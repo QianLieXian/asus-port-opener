@@ -6,7 +6,7 @@ trap 'rm -rf "$BOX"' EXIT
 mkdir -p "$BOX/bin" "$BOX/jffs/scripts" "$BOX/tmp"
 export STATE="$BOX"
 export PATH="$BOX/bin:$PATH"
-sed "s|/jffs|$BOX/jffs|g;s|/tmp/.asus-port-opener-lock|$BOX/tmp/lock|g" "$REPO/router.sh" > "$BOX/router.sh"
+sed "s|/jffs|$BOX/jffs|g;s|/tmp/.asus-port-opener-lock|$BOX/tmp/lock|g;s|^SYS_PATH=.*|SYS_PATH=$BOX/bin:/usr/bin:/bin|" "$REPO/router.sh" > "$BOX/router.sh"
 cat > "$BOX/bin/id" <<'SH'
 #!/bin/sh
 echo "${MOCK_UID-0}"
@@ -40,11 +40,12 @@ chmod +x "$BOX/bin/"*
 : > "$BOX/rules"
 echo 0 > "$BOX/nvram"
 F="$BOX/jffs/scripts/firewall-start"
-run() { sh "$BOX/router.sh" "$@"; }
+run() { PATH=/usr/bin:/bin sh "$BOX/router.sh" "$@"; }
 line() { printf '%s\n' "$1" | grep -Fqx "$2"; }
 reject() { if "$@" >"$BOX/rejected" 2>&1; then echo 'Expected failure' >&2; exit 1; fi; }
 sh -n "$REPO/router.sh"
 line "$(run probe)" CONNECTED=1
+line "$(run probe)" "IPTABLES=$BOX/bin/iptables"
 line "$(run query 28000)" LIVE=0
 line "$(run open 28000 temporary)" LIVE=1
 [ ! -e "$F" ] && [ "$(cat "$BOX/nvram")" = 0 ]
@@ -92,4 +93,14 @@ rm "$F"
 line "$(run open 65535 persistent)" PERSISTENT=1
 sh -n "$F"
 line "$(run query 65535)" LIVE=1
+# A v1.0.0-managed rule is recognized and upgraded without making duplicates.
+printf '#!/bin/sh\n%s\n# keep me\n' 'iptables -C INPUT -p tcp --dport 30000 -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p tcp --dport 30000 -j ACCEPT # ASUS-Port-Opener TCP 30000' > "$F"
+line "$(run query 30000)" PERSISTENT=1
+line "$(run open 30000 persistent)" PERSISTENT=1
+[ "$(grep -c 'ASUS-Port-Opener TCP 30000' "$F")" = 1 ]
+grep -Fq '# keep me' "$F"
+mv "$BOX/bin/iptables" "$BOX/bin/iptables.disabled"
+reject run open 32111 temporary
+grep -Fq 'No firewall change was made' "$BOX/rejected"
+! grep -Fqx 32111 "$BOX/rules"
 printf '%s\n' 'Router mock tests passed: connection probe, input validation, live/persistent query, idempotence, script preservation, backup, reboot hook, rollback, limits.'

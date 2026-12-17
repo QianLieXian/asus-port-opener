@@ -57,7 +57,7 @@ public final class MainActivity extends Activity {
 
         LinearLayout conn=panel("路由器连接",form,13);
         host=field(conn,"地址","192.168.50.1",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI);
-        sshPort=field(conn,"SSH 端口","22",InputType.TYPE_CLASS_NUMBER);
+        sshPort=field(conn,"SSH 端口","1025",InputType.TYPE_CLASS_NUMBER);
         user=field(conn,"SSH 用户名","",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
         secret=field(conn,"SSH 密码","",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);
         keyLabel=label("当前使用密码认证",12,SECOND); add(conn,keyLabel,7);

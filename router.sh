@@ -2,6 +2,25 @@
 # Shared POSIX payload; delivered over SSH stdin, never fetched by the router.
 set -u
 export LC_ALL=C
+# An SSH exec shell need not inherit the interactive login PATH.
+SYS_PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/sbin:/usr/local/bin
+PATH="$SYS_PATH${PATH:+:$PATH}"
+export PATH
+find_exe() {
+    name=$1
+    rest=$PATH
+    while :; do
+        dir=${rest%%:*}
+        case "$dir" in /*)
+            if [ -f "$dir/$name" ] && [ -x "$dir/$name" ]; then
+                printf '%s\n' "$dir/$name"
+                return 0
+            fi
+        ;; esac
+        [ "$rest" != "$dir" ] || return 1
+        rest=${rest#*:}
+    done
+}
 die() { printf '%s\n' "$*" >&2; exit 1; }
 
 ACTION=${1-}
@@ -21,11 +40,12 @@ lock() {
     trap cleanup 0
     trap 'exit 1' HUP INT TERM
 }
-command -v iptables >/dev/null 2>&1 || die 'iptables is not available on this router.'
+IPT=$(find_exe iptables) || die 'Cannot find IPv4 iptables in system directories or SSH PATH. No firewall change was made. Check the firmware or paste the read-only diagnostic from the README.'
+NVRAM=$(find_exe nvram) || NVRAM=''
 [ "$(id -u)" = 0 ] || die 'SSH account needs root privileges to manage the router firewall.'
-iptables -S INPUT >/dev/null 2>&1 || die 'Cannot read IPv4 INPUT rules.'
+"$IPT" -S INPUT >/dev/null || die 'Found iptables, but could not read IPv4 INPUT; check firmware and SSH privileges.'
 if [ "$ACTION" = probe ]; then
-    printf 'CONNECTED=1\n'
+    printf 'CONNECTED=1\nIPTABLES=%s\n' "$IPT"
     exit 0
 fi
 PORT=${2-}
@@ -33,16 +53,26 @@ case "$ACTION" in open|query) :;; *) die 'Unknown operation.';; esac
 case "$PORT" in ''|0*|*[!0-9]*) die 'Invalid TCP port.';; esac
 [ "${#PORT}" -le 5 ] && [ "$PORT" -le 65535 ] || die 'TCP port must be 1-65535.'
 MARK="# ASUS-Port-Opener TCP $PORT"
-BLOCK="iptables -C INPUT -p tcp --dport $PORT -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p tcp --dport $PORT -j ACCEPT $MARK"
-has_rule() { iptables -C INPUT -p tcp --dport "$PORT" -j ACCEPT 2>/dev/null; }
+LEGACY="iptables -C INPUT -p tcp --dport $PORT -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p tcp --dport $PORT -j ACCEPT $MARK"
+boot_dir=${IPT%/*}
+case "$boot_dir" in
+    *[!a-zA-Z0-9_./-]*) boot_dir='' ;;
+esac
+BOOT_PATH="${boot_dir:+$boot_dir:}$SYS_PATH"
+BLOCK="(PATH='$BOOT_PATH'; export PATH; iptables -C INPUT -p tcp --dport $PORT -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p tcp --dport $PORT -j ACCEPT) $MARK"
+has_block() {
+    grep -Fqx "$LEGACY" "$FILE" || grep -Fqx "$BLOCK" "$FILE" ||
+        grep -F "$MARK" "$FILE" | grep -F "iptables -I INPUT 1 -p tcp --dport $PORT -j ACCEPT) $MARK" >/dev/null
+}
+has_rule() { "$IPT" -C INPUT -p tcp --dport "$PORT" -j ACCEPT 2>/dev/null; }
 read_live() {
     has_rule
     rc=$?
     case "$rc" in 0) printf 1;; 1) printf 0;; *) die 'Could not check the live iptables rule.';; esac
 }
 persist_state() {
-    if [ -r "$FILE" ] && grep -Fqx "$BLOCK" "$FILE"; then
-        if [ -x "$FILE" ] && command -v nvram >/dev/null 2>&1 && [ "$(nvram get jffs2_scripts 2>/dev/null)" = 1 ]; then
+    if [ -r "$FILE" ] && has_block; then
+        if [ -x "$FILE" ] && [ -n "$NVRAM" ] && [ "$("$NVRAM" get jffs2_scripts 2>/dev/null)" = 1 ]; then
             printf 1
         else
             printf disabled
@@ -69,7 +99,7 @@ restore_file() {
     fi
 }
 if [ "$MODE" = persistent ]; then
-    command -v nvram >/dev/null 2>&1 || die 'Persistent mode requires ASUS firmware with JFFS user-script support.'
+    [ -n "$NVRAM" ] || die 'Persistent mode requires ASUS firmware with JFFS user-script support.'
     [ -d /jffs ] && [ -w /jffs ] || die 'JFFS is not writable; enable and initialize it first.'
     [ ! -L "$SCRIPTS" ] || die 'JFFS script directory is a symlink; no changes made.'
     mkdir -p "$SCRIPTS" || die 'Cannot create JFFS script directory.'
@@ -92,33 +122,36 @@ if [ "$MODE" = persistent ]; then
         if [ ! -s "$FILE" ]; then
             printf '#!/bin/sh\n%s\n' "$BLOCK" > "$TMP" || die 'Cannot write firewall-start.'
         elif ! grep -Fqx "$BLOCK" "$FILE"; then
-            { printf '%s\n%s\n' "$first" "$BLOCK" && tail -n +2 "$FILE"; } > "$TMP" || die 'Cannot write firewall-start.'
+            # Replace precisely this tool's older rule for the same port, never unrelated shell lines.
+            { printf '%s\n%s\n' "$first" "$BLOCK" &&
+                tail -n +2 "$FILE" | awk -v old="$LEGACY" -v tail="iptables -I INPUT 1 -p tcp --dport $PORT -j ACCEPT) $MARK" '$0 != old && !(index($0,"(PATH=")==1 && substr($0,length($0)-length(tail)+1)==tail)'; } > "$TMP" ||
+                die 'Cannot write firewall-start.'
         fi
         chmod u+x "$TMP" && sh -n "$TMP" || die 'firewall-start did not pass syntax verification.'
         mv -f "$TMP" "$FILE" || die 'Cannot install updated firewall-start.'
         TMP=''
         PERSIST_CHANGED=1
     fi
-    old_setting=$(nvram get jffs2_scripts 2>/dev/null)
+    old_setting=$("$NVRAM" get jffs2_scripts 2>/dev/null)
     if [ "$old_setting" != 1 ]; then
-        if ! (nvram set jffs2_scripts=1 && nvram commit); then
+        if ! ("$NVRAM" set jffs2_scripts=1 && "$NVRAM" commit); then
             restore_file
-            nvram set "jffs2_scripts=$old_setting" >/dev/null 2>&1 || :
+            "$NVRAM" set "jffs2_scripts=$old_setting" >/dev/null 2>&1 || :
             die 'Could not enable JFFS user scripts; firewall-start update was rolled back where possible.'
         fi
     fi
 fi
 restore_setting() {
     if [ "$MODE" = persistent ] && [ "${old_setting-1}" != 1 ]; then
-        (nvram set "jffs2_scripts=$old_setting" && nvram commit) >/dev/null 2>&1 || :
+        ("$NVRAM" set "jffs2_scripts=$old_setting" && "$NVRAM" commit) >/dev/null 2>&1 || :
     fi
 }
 live=$(read_live) || { restore_file; restore_setting; exit 1; }
 if [ "$live" = 0 ]; then
-    if ! iptables -I INPUT 1 -p tcp --dport "$PORT" -j ACCEPT; then
+    if ! "$IPT" -I INPUT 1 -p tcp --dport "$PORT" -j ACCEPT; then
         restore_file
         if [ "$MODE" = persistent ] && [ "${old_setting-1}" != 1 ]; then
-            (nvram set "jffs2_scripts=$old_setting" && nvram commit) >/dev/null 2>&1 || :
+            ("$NVRAM" set "jffs2_scripts=$old_setting" && "$NVRAM" commit) >/dev/null 2>&1 || :
         fi
         die 'Could not open the port; inspect the router error above.'
     fi

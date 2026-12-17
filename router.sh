@@ -84,6 +84,36 @@ prepare_workdir() {
     done
     return 1
 }
+# Some firmware exposes a hardware utility named sh earlier in PATH.
+# Never execute firewall-start for validation, and never trust a validator
+# that accepts invalid syntax or writes diagnostics with exit status zero.
+syntax_with() {
+    good=$(printf ':\n' | "$@" -n 2>&1) && [ -z "$good" ] || return 2
+    if printf 'if then\n' | "$@" -n >/dev/null 2>&1; then return 2; fi
+    if diagnostic=$("$@" -n "$syntax_file" 2>&1) && [ -z "$diagnostic" ]; then
+        return 0
+    fi
+    printf '%s\n' "firewall-start syntax check failed: $diagnostic" >&2
+    return 1
+}
+syntax_check() {
+    syntax_file=$1
+    validator=/bin/sh
+    if [ -x "$validator" ]; then
+        syntax_with "$validator"
+        validation_result=$?
+        [ "$validation_result" = 2 ] || return "$validation_result"
+    fi
+    for busy_shell in /bin/busybox /usr/bin/busybox; do
+        if [ -x "$busy_shell" ]; then
+            syntax_with "$busy_shell" sh
+            validation_result=$?
+            [ "$validation_result" = 2 ] || return "$validation_result"
+        fi
+    done
+    printf '%s\n' 'No verified shell supports syntax-only validation; persistent changes were not applied.' >&2
+    return 1
+}
 IPT=$(find_exe iptables) || die 'Cannot find IPv4 iptables in system directories or SSH PATH. No firewall change was made. Check the firmware or paste the read-only diagnostic from the README.'
 NVRAM=$(find_exe nvram) || NVRAM=''
 euid=$(effective_uid) || die 'Cannot determine the SSH effective UID: /proc/self/status and id are unavailable. No firewall change was made.'
@@ -230,7 +260,7 @@ close_one() {
                 cp -p "$FILE" "$CLOSE_BACKUP" || { rm -f "$CLOSE_BACKUP"; die 'Cannot back up existing firewall-start.'; }
                 TMP="$WORKDIR/firewall-start.new"
                 cp -p "$FILE" "$TMP" || die 'Cannot preserve firewall-start permissions.'
-                edit_blocks remove > "$TMP" && sh -n "$TMP" && mv -f "$TMP" "$FILE" || die 'Could not remove the startup rule; no live rule was deleted.'
+                edit_blocks remove > "$TMP" && syntax_check "$TMP" && mv -f "$TMP" "$FILE" || die 'Could not remove the startup rule; no live rule was deleted.'
                 ;;
             3) :;;
             *) die 'Could not inspect the startup hook; no live rule was deleted.';;
@@ -339,10 +369,12 @@ if [ "$MODE" = persistent ]; then
         elif ! grep -Fqx "$BLOCK" "$FILE"; then
             edit_blocks replace > "$TMP" || die 'Cannot write firewall-start.'
         fi
-        chmod u+x "$TMP" && sh -n "$TMP" || die 'firewall-start did not pass syntax verification.'
+        chmod u+x "$TMP" && syntax_check "$TMP" || die 'firewall-start did not pass syntax verification.'
         mv -f "$TMP" "$FILE" || die 'Cannot install updated firewall-start.'
         TMP=''
         PERSIST_CHANGED=1
+    else
+        syntax_check "$FILE" || die 'Existing firewall-start could not be validated; no firewall rule was changed.'
     fi
     old_setting=$("$NVRAM" get jffs2_scripts 2>/dev/null)
     if [ "$old_setting" != 1 ]; then

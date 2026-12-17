@@ -263,8 +263,38 @@ reject env MOCK_MKDIR=0 sh "$BOX/router.sh" open 47984 persistent tcp
 grep -Fq 'Cannot create a private staging directory' "$BOX/rejected"
 [ "$(cat "$F")" = "$before_hook" ]
 if grep -Fqx 47984 "$BOX/rules" || [ -e "$BOX/unexpected-mktemp" ]; then exit 1; fi
+# A firmware utility named sh can print errors and still return success.
+# Start the script with the real interpreter, then poison the router PATH.
+cat > "$BOX/bin/sh" <<'SH'
+#!/bin/sh
+printf '%s\n' 'Error: Invalid switch' >&2
+echo invoked > "$STATE/unexpected-sh"
+exit 0
+SH
+chmod +x "$BOX/bin/sh"
+printf '#!/bin/sh\n%s\n' 'iptables -C INPUT -p tcp --dport 28000 -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p tcp --dport 28000 -j ACCEPT # AudioShare-28000' > "$F"
+before_audio=$(tail -n +2 "$F")
+r=$(run open 47984 persistent tcp)
+line "$r" LIVE=1
+line "$r" PERSISTENT=1
+grep -Fqx "$before_audio" "$F"
+if [ -e "$BOX/unexpected-sh" ]; then exit 1; fi
+run open 47984 persistent tcp >/dev/null
+grep -Fqx "$before_audio" "$F"
+r=$(SSH_CONNECTION='192.0.2.2 54321 192.0.2.1 1025' run close tcp:47984)
+line "$r" CLOSED=tcp:47984
+grep -Fqx "$before_audio" "$F"
+if [ -e "$BOX/unexpected-sh" ]; then exit 1; fi
+# Invalid syntax must fail before replacing the user's hook or allowing traffic.
+printf '#!/bin/sh\nif then\n' > "$F"
+cp "$F" "$BOX/broken-original"
+reject run open 47984 persistent tcp
+grep -Fq 'syntax check failed' "$BOX/rejected"
+cmp "$F" "$BOX/broken-original"
+if grep -Fqx 47984 "$BOX/rules"; then exit 1; fi
+rm -f "$BOX/bin/sh"
 mv "$BOX/bin/iptables" "$BOX/bin/iptables.disabled"
 reject run open 32111 temporary
 grep -Fq 'No firewall change was made' "$BOX/rejected"
 ! grep -Fqx 32111 "$BOX/rules"
-printf '%s\n' 'Router mock tests passed: connection probe, input validation, live/persistent query, idempotence, script preservation, backup, reboot hook, rollback, protocol-aware close, SSH and unmanaged-rule protection, and persistent edits without mktemp.'
+printf '%s\n' 'Router mock tests passed: connection probe, input validation, live/persistent query, idempotence, script preservation, backup, reboot hook, rollback, protocol-aware close, SSH and unmanaged-rule protection, and persistent edits without mktemp, shadowed sh, and invalid startup scripts.'

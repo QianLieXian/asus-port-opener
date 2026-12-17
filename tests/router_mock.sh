@@ -1,0 +1,95 @@
+#!/bin/sh
+set -eu
+REPO=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+BOX=$(mktemp -d)
+trap 'rm -rf "$BOX"' EXIT
+mkdir -p "$BOX/bin" "$BOX/jffs/scripts" "$BOX/tmp"
+export STATE="$BOX"
+export PATH="$BOX/bin:$PATH"
+sed "s|/jffs|$BOX/jffs|g;s|/tmp/.asus-port-opener-lock|$BOX/tmp/lock|g" "$REPO/router.sh" > "$BOX/router.sh"
+cat > "$BOX/bin/id" <<'SH'
+#!/bin/sh
+echo "${MOCK_UID-0}"
+SH
+cat > "$BOX/bin/iptables" <<'SH'
+#!/bin/sh
+set -eu
+[ "$2" = INPUT ]
+case "$1" in
+ -S) [ "${MOCK_IPT_READ-1}" = 1 ];;
+ -C) [ "$#" = 8 ] && [ "$3 $4 $5 $7 $8" = '-p tcp --dport -j ACCEPT' ] || exit 2
+     [ "${MOCK_IPT_CHECK-1}" = 1 ] || exit 2
+     grep -Fqx "$6" "$STATE/rules";;
+ -I) [ "$#" = 9 ] && [ "$3 $4 $5 $6 $8 $9" = '1 -p tcp --dport -j ACCEPT' ] || exit 2
+     [ "${MOCK_IPT_OPEN-1}" = 1 ] || exit 2
+     printf '%s\n' "$7" >> "$STATE/rules";;
+ *) exit 2;;
+esac
+SH
+cat > "$BOX/bin/nvram" <<'SH'
+#!/bin/sh
+set -eu
+case "$1" in
+ get) cat "$STATE/nvram";;
+ set) printf '%s\n' "${2#*=}" > "$STATE/nvram";;
+ commit) [ "${MOCK_COMMIT-1}" = 1 ];;
+ *) exit 2;;
+esac
+SH
+chmod +x "$BOX/bin/"*
+: > "$BOX/rules"
+echo 0 > "$BOX/nvram"
+F="$BOX/jffs/scripts/firewall-start"
+run() { sh "$BOX/router.sh" "$@"; }
+line() { printf '%s\n' "$1" | grep -Fqx "$2"; }
+reject() { if "$@" >"$BOX/rejected" 2>&1; then echo 'Expected failure' >&2; exit 1; fi; }
+sh -n "$REPO/router.sh"
+line "$(run probe)" CONNECTED=1
+line "$(run query 28000)" LIVE=0
+line "$(run open 28000 temporary)" LIVE=1
+[ ! -e "$F" ] && [ "$(cat "$BOX/nvram")" = 0 ]
+line "$(run open 28000 temporary)" PERSISTENT=0
+[ "$(wc -l < "$BOX/rules")" -eq 1 ]
+printf '#!/bin/sh\n# marker before update\nprintf "ORIGINAL\\n"\nexit 0' > "$F"
+before=$(cat "$F")
+r=$(run open 28000 persistent)
+line "$r" PERSISTENT=1
+line "$r" LIVE=1
+[ "$(cat "$BOX/nvram")" = 1 ]
+backup=$(printf '%s\n' "$r" | sed -n 's/^BACKUP=//p')
+[ "$(cat "$backup")" = "$before" ]
+[ "$(tail -n +3 "$F")" = "$(printf '%s\n' "$before" | tail -n +2)" ] || exit 1
+[ -x "$F" ]
+cp "$F" "$BOX/current"
+run open 28000 persistent >/dev/null
+cmp "$F" "$BOX/current"
+[ "$(wc -l < "$BOX/rules")" -eq 1 ]
+: > "$BOX/rules"
+line "$(run query 28000)" LIVE=0
+line "$(run query 28000)" PERSISTENT=1
+[ "$(sh "$F")" = ORIGINAL ]
+line "$(run query 28000)" LIVE=1
+echo 0 > "$BOX/nvram"
+line "$(run query 28000)" PERSISTENT=disabled
+reject env MOCK_COMMIT=0 sh "$BOX/router.sh" open 65535 persistent
+cmp "$F" "$BOX/current"
+[ "$(cat "$BOX/nvram")" = 0 ]
+reject env MOCK_IPT_OPEN=0 sh "$BOX/router.sh" open 44444 persistent
+cmp "$F" "$BOX/current"
+[ "$(cat "$BOX/nvram")" = 0 ]
+line "$(run query 44444)" LIVE=0
+reject env MOCK_IPT_CHECK=0 sh "$BOX/router.sh" query 28000
+reject env MOCK_UID=1000 sh "$BOX/router.sh" query 28000
+for p in '' 0 028000 65536 9876543210100 -1 '22; id' '1 2'; do
+  reject run open "$p" persistent
+done
+cmp "$F" "$BOX/current"
+mv "$F" "$F.real"
+ln -s "$F.real" "$F"
+reject run open 28001 persistent
+[ -L "$F" ]
+rm "$F"
+line "$(run open 65535 persistent)" PERSISTENT=1
+sh -n "$F"
+line "$(run query 65535)" LIVE=1
+printf '%s\n' 'Router mock tests passed: connection probe, input validation, live/persistent query, idempotence, script preservation, backup, reboot hook, rollback, limits.'

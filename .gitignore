@@ -1,0 +1,9 @@
+windows/.build/
+windows/ASUS-Port-Opener.exe
+windows/router.sh
+android/out/
+*.p12
+*.jks
+*.keystore
+*.idsig
+.DS_Store

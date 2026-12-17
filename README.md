@@ -1,2 +1,31 @@
-# asus-port-opener
-华硕路由器 TCP 端口开放器 · SSH 一键开放与查询 · Windows / Android
+# 华硕路由器端口开放器
+
+通过 SSH 给自己的华硕路由器放行本机 IPv4 TCP 端口。填完直接点 **开放**，无需先测试连接；也可以只点 **查询**，不更改防火墙。
+
+**[下载正式版（Windows EXE / Android APK）](https://github.com/QianLieXian/asus-port-opener/releases/latest)**
+
+## 使用
+
+1. 在路由器设置中启用 **仅 LAN 的 SSH**，手机或电脑连到能访问路由器的网络。
+2. 默认 `192.168.50.1:22`。如你平时运行 `ssh -p 1025 admin@192.168.50.1`，就把 SSH 端口填 `1025`、用户名填 `admin`。支持密码或 OpenSSH 私钥及其口令。
+3. 填目标 TCP 端口（1–65535），选 **临时开放**（默认）或 **永久开放**，点 **开放**。首次接入要核对 SSH 主机指纹，再确认连接；之后指纹有变会拒绝。
+4. **查询**分别显示现在有没有完全匹配的 INPUT 放行规则，以及本工具有没有为该端口配置开机恢复。以其他方式写的开机规则不会出现在第二项；能否从公网连上也不由这项查询判断。以前开过永久模式时，再点临时开放不会取消已配置的开机规则。
+
+**临时**只插入运行中的规则，防火墙重载或路由器重启后可能消失。**永久**还向 `/jffs/scripts/firewall-start` 加一条带标记的规则，启用 `jffs2_scripts`，保留原脚本并在写入前备份。它依赖支持 JFFS 用户脚本的 Merlin / GNUton 或兼容固件；普通原厂固件不保证支持。程序不会更改 SSH 设置、清空防火墙或关掉防火墙。
+
+### 这不是 NAT 端口转发
+
+操作的是路由器本机 `iptables INPUT`，不是把公网流量转到局域网电脑。放行规则不限制来源接口；若 WAN 可达且路由器相应端口有服务监听，该服务也可能暴露。不要借此把路由器 SSH 或管理页暴露到公网。若要把公网流量转发给内网 Windows 服务，用 [华硕虚拟服务器 / 端口转发](https://www.asus.com/support/faq/1037906/) 并确认 Windows 自身防火墙及上游网络条件。
+
+### 私钥和主机指纹
+
+密码、私钥内容和私钥口令不会被保存或上传；主机指纹保存在本地。不要在不可信网络上盲目同意首次指纹；路由器换机或重置后，独立核实新指纹，再处理旧记录。Windows 的指纹目录是 `%AppData%\ASUS-Port-Opener\host-keys`。Android 的指纹保存在应用私有数据，清除应用数据会清除记录。PuTTY 的 PPK 文件需先转换为 OpenSSH 格式。
+
+## 构建与检查
+
+- Windows x64：`sh windows/build.sh`，正式版使用 Go 1.27.5；最低编译版本见 `windows/go.mod`。无须在运行端安装 Python、Java 或 .NET。
+- Android：见 [Android 构建说明](android/BUILD.md)。发布包最低支持 Android 5.0；运行端无需额外运行环境。安装不经应用商店的 APK 时，需要允许当前文件管理器安装未知应用。Windows EXE 没有代码签名，可能看到 SmartScreen 提示；可先核对发布页 SHA-256。
+- 防火墙脚本：在 Linux 运行 `sh tests/router_mock.sh`。测试不会读取真实设备或修改系统防火墙。
+- 为路由器重启恢复写入了正确的钩子，实际型号与固件仍须真机验证。项目不隶属于 ASUS。
+
+固件参考：[Asuswrt-Merlin 用户脚本](https://github.com/RMerl/asuswrt-merlin.ng/wiki/User-scripts) · [GNUton 兼容机型](https://gnuton.asuswrt-merlin.net/firmware/)。

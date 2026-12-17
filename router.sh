@@ -1,0 +1,127 @@
+#!/bin/sh
+# Shared POSIX payload; delivered over SSH stdin, never fetched by the router.
+set -u
+export LC_ALL=C
+die() { printf '%s\n' "$*" >&2; exit 1; }
+
+ACTION=${1-}
+SCRIPTS=/jffs/scripts
+FILE=$SCRIPTS/firewall-start
+LOCK=/tmp/.asus-port-opener-lock
+TMP=''
+BACKUP=''
+PERSIST_CHANGED=0
+HAD_FILE=0
+cleanup() {
+    [ -z "$TMP" ] || rm -f "$TMP"
+    rmdir "$LOCK" 2>/dev/null || :
+}
+lock() {
+    mkdir "$LOCK" 2>/dev/null || die 'Another port operation is in progress (or a stale lock exists).'
+    trap cleanup 0
+    trap 'exit 1' HUP INT TERM
+}
+command -v iptables >/dev/null 2>&1 || die 'iptables is not available on this router.'
+[ "$(id -u)" = 0 ] || die 'SSH account needs root privileges to manage the router firewall.'
+iptables -S INPUT >/dev/null 2>&1 || die 'Cannot read IPv4 INPUT rules.'
+if [ "$ACTION" = probe ]; then
+    printf 'CONNECTED=1\n'
+    exit 0
+fi
+PORT=${2-}
+case "$ACTION" in open|query) :;; *) die 'Unknown operation.';; esac
+case "$PORT" in ''|0*|*[!0-9]*) die 'Invalid TCP port.';; esac
+[ "${#PORT}" -le 5 ] && [ "$PORT" -le 65535 ] || die 'TCP port must be 1-65535.'
+MARK="# ASUS-Port-Opener TCP $PORT"
+BLOCK="iptables -C INPUT -p tcp --dport $PORT -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p tcp --dport $PORT -j ACCEPT $MARK"
+has_rule() { iptables -C INPUT -p tcp --dport "$PORT" -j ACCEPT 2>/dev/null; }
+read_live() {
+    has_rule
+    rc=$?
+    case "$rc" in 0) printf 1;; 1) printf 0;; *) die 'Could not check the live iptables rule.';; esac
+}
+persist_state() {
+    if [ -r "$FILE" ] && grep -Fqx "$BLOCK" "$FILE"; then
+        if [ -x "$FILE" ] && command -v nvram >/dev/null 2>&1 && [ "$(nvram get jffs2_scripts 2>/dev/null)" = 1 ]; then
+            printf 1
+        else
+            printf disabled
+        fi
+    else
+        printf 0
+    fi
+}
+report() {
+    live=$(read_live) || exit 1
+    printf 'PORT=%s\nLIVE=%s\nPERSISTENT=%s\n' "$PORT" "$live" "$(persist_state)"
+}
+if [ "$ACTION" = query ]; then report; exit 0; fi
+MODE=${3-}
+case "$MODE" in temporary|persistent) :;; *) die 'Unknown persistence mode.';; esac
+lock
+restore_file() {
+    if [ "$PERSIST_CHANGED" = 1 ]; then
+        if [ "$HAD_FILE" = 1 ]; then
+            mv -f "$BACKUP" "$FILE" || printf '%s\n' 'Rollback failed; use the firewall-start backup in /jffs/scripts.' >&2
+        else
+            rm -f "$FILE" || printf '%s\n' 'Rollback failed; inspect firewall-start in /jffs/scripts.' >&2
+        fi
+    fi
+}
+if [ "$MODE" = persistent ]; then
+    command -v nvram >/dev/null 2>&1 || die 'Persistent mode requires ASUS firmware with JFFS user-script support.'
+    [ -d /jffs ] && [ -w /jffs ] || die 'JFFS is not writable; enable and initialize it first.'
+    [ ! -L "$SCRIPTS" ] || die 'JFFS script directory is a symlink; no changes made.'
+    mkdir -p "$SCRIPTS" || die 'Cannot create JFFS script directory.'
+    [ ! -L "$FILE" ] || die 'firewall-start is a symlink; no changes made.'
+    if [ -e "$FILE" ]; then
+        [ -f "$FILE" ] && [ -r "$FILE" ] || die 'Existing firewall-start is not a readable regular file.'
+        HAD_FILE=1
+        if [ -s "$FILE" ]; then
+            IFS= read -r first < "$FILE" || first=${first-}
+            case "$first" in '#!'*/sh|'#!'*/ash|'#!'*/bash|'#!'*/busybox\ sh|'#!'*/env\ sh|'#!'*/env\ bash) :;; *) die 'Existing firewall-start has no supported shell shebang; no changes made.';; esac
+        fi
+    fi
+    if [ ! -s "$FILE" ] || ! grep -Fqx "$BLOCK" "$FILE" || [ ! -x "$FILE" ]; then
+        if [ "$HAD_FILE" = 1 ]; then
+            BACKUP=$(mktemp "$SCRIPTS/firewall-start.apo-backup.XXXXXX") || die 'Cannot prepare backup.'
+            cp -p "$FILE" "$BACKUP" || die 'Cannot back up existing firewall-start.'
+        fi
+        TMP=$(mktemp "$SCRIPTS/.firewall-start.apo.XXXXXX") || die 'Cannot prepare firewall-start update.'
+        if [ "$HAD_FILE" = 1 ]; then cp -p "$FILE" "$TMP" || die 'Cannot preserve firewall-start permissions.'; fi
+        if [ ! -s "$FILE" ]; then
+            printf '#!/bin/sh\n%s\n' "$BLOCK" > "$TMP" || die 'Cannot write firewall-start.'
+        elif ! grep -Fqx "$BLOCK" "$FILE"; then
+            { printf '%s\n%s\n' "$first" "$BLOCK" && tail -n +2 "$FILE"; } > "$TMP" || die 'Cannot write firewall-start.'
+        fi
+        chmod u+x "$TMP" && sh -n "$TMP" || die 'firewall-start did not pass syntax verification.'
+        mv -f "$TMP" "$FILE" || die 'Cannot install updated firewall-start.'
+        TMP=''
+        PERSIST_CHANGED=1
+    fi
+    old_setting=$(nvram get jffs2_scripts 2>/dev/null)
+    if [ "$old_setting" != 1 ]; then
+        if ! (nvram set jffs2_scripts=1 && nvram commit); then
+            restore_file
+            nvram set "jffs2_scripts=$old_setting" >/dev/null 2>&1 || :
+            die 'Could not enable JFFS user scripts; firewall-start update was rolled back where possible.'
+        fi
+    fi
+fi
+restore_setting() {
+    if [ "$MODE" = persistent ] && [ "${old_setting-1}" != 1 ]; then
+        (nvram set "jffs2_scripts=$old_setting" && nvram commit) >/dev/null 2>&1 || :
+    fi
+}
+live=$(read_live) || { restore_file; restore_setting; exit 1; }
+if [ "$live" = 0 ]; then
+    if ! iptables -I INPUT 1 -p tcp --dport "$PORT" -j ACCEPT; then
+        restore_file
+        if [ "$MODE" = persistent ] && [ "${old_setting-1}" != 1 ]; then
+            (nvram set "jffs2_scripts=$old_setting" && nvram commit) >/dev/null 2>&1 || :
+        fi
+        die 'Could not open the port; inspect the router error above.'
+    fi
+fi
+report
+if [ -n "$BACKUP" ] && [ -f "$BACKUP" ]; then printf 'BACKUP=%s\n' "$BACKUP"; fi

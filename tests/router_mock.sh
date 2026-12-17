@@ -6,7 +6,7 @@ trap 'rm -rf "$BOX"' EXIT
 mkdir -p "$BOX/bin" "$BOX/jffs/scripts" "$BOX/tmp"
 export STATE="$BOX"
 export PATH="$BOX/bin:$PATH"
-sed "s|/jffs|$BOX/jffs|g;s|/tmp/.asus-port-opener-lock|$BOX/tmp/lock|g;s|^SYS_PATH=.*|SYS_PATH=$BOX/bin:/usr/bin:/bin|" "$REPO/router.sh" > "$BOX/router.sh"
+sed "s|/jffs|$BOX/jffs|g;s|/tmp/.asus-port-opener-lock|$BOX/tmp/lock|g;s|/proc/self/status|$BOX/tmp/status|g;s|^SYS_PATH=.*|SYS_PATH=$BOX/bin:/usr/bin:/bin|" "$REPO/router.sh" > "$BOX/router.sh"
 cat > "$BOX/bin/id" <<'SH'
 #!/bin/sh
 echo "${MOCK_UID-0}"
@@ -81,6 +81,29 @@ cmp "$F" "$BOX/current"
 line "$(run query 44444)" LIVE=0
 reject env MOCK_IPT_CHECK=0 sh "$BOX/router.sh" query 28000
 reject env MOCK_UID=1000 sh "$BOX/router.sh" query 28000
+grep -Fq 'effective UID 1000' "$BOX/rejected"
+# Minimal remote PATH: no id executable, but the kernel reports the true euid.
+sed "s|^SYS_PATH=.*|SYS_PATH=$BOX/bin|" "$BOX/router.sh" > "$BOX/min.sh"
+mv "$BOX/bin/id" "$BOX/bin/id.disabled"
+minimal() { PATH='' /bin/sh "$BOX/min.sh" "$@"; }
+printf 'Name:\tsh\nUid:\t1000\t0\t0\t0\n' > "$BOX/tmp/status"
+line "$(minimal probe)" CONNECTED=1
+printf 'Uid:\t0\t1000\t0\t0\n' > "$BOX/tmp/status"
+reject minimal open 32112 temporary
+grep -Fq 'effective UID 1000' "$BOX/rejected"
+! grep -Fqx 32112 "$BOX/rules"
+printf 'Uid:\t0\n' > "$BOX/tmp/status"
+reject minimal probe
+grep -Fq 'Cannot determine the SSH effective UID' "$BOX/rejected"
+cat > "$BOX/bin/busybox" <<'SH'
+#!/bin/sh
+[ "$*" = 'id -u' ] || exit 1
+echo 0
+SH
+chmod +x "$BOX/bin/busybox"
+line "$(minimal probe)" CONNECTED=1
+rm -f "$BOX/tmp/status" "$BOX/bin/busybox"
+mv "$BOX/bin/id.disabled" "$BOX/bin/id"
 for p in '' 0 028000 65536 9876543210100 -1 '22; id' '1 2'; do
   reject run open "$p" persistent
 done

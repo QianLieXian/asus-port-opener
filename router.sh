@@ -23,6 +23,29 @@ find_exe() {
 }
 die() { printf '%s\n' "$*" >&2; exit 1; }
 
+print_uid() {
+    case "$1" in ''|*[!0-9]*) return 1;; esac
+    printf '%s\n' "$1"
+}
+effective_uid() {
+    # /proc reports real, effective, saved and filesystem UIDs, in that order.
+    # BusyBox builds can omit the id applet or its symlink.
+    if [ -r /proc/self/status ]; then
+        while read -r field real effective remainder; do
+            case "$field" in
+                Uid:) print_uid "$effective" && return 0; break;;
+            esac
+        done < /proc/self/status
+    fi
+    if id_exe=$(find_exe id) && uid_text=$("$id_exe" -u 2>/dev/null); then
+        print_uid "$uid_text" && return 0
+    fi
+    if busybox_exe=$(find_exe busybox) && uid_text=$("$busybox_exe" id -u 2>/dev/null); then
+        print_uid "$uid_text" && return 0
+    fi
+    return 1
+}
+
 ACTION=${1-}
 SCRIPTS=/jffs/scripts
 FILE=$SCRIPTS/firewall-start
@@ -42,7 +65,8 @@ lock() {
 }
 IPT=$(find_exe iptables) || die 'Cannot find IPv4 iptables in system directories or SSH PATH. No firewall change was made. Check the firmware or paste the read-only diagnostic from the README.'
 NVRAM=$(find_exe nvram) || NVRAM=''
-[ "$(id -u)" = 0 ] || die 'SSH account needs root privileges to manage the router firewall.'
+euid=$(effective_uid) || die 'Cannot determine the SSH effective UID: /proc/self/status and id are unavailable. No firewall change was made.'
+[ "$euid" = 0 ] || die "SSH session is not root (effective UID $euid). No firewall change was made."
 "$IPT" -S INPUT >/dev/null || die 'Found iptables, but could not read IPv4 INPUT; check firmware and SSH privileges.'
 if [ "$ACTION" = probe ]; then
     printf 'CONNECTED=1\nIPTABLES=%s\n' "$IPT"

@@ -21,13 +21,15 @@
 
 密码、私钥内容和私钥口令不会被保存或上传；主机指纹保存在本地。不要在不可信网络上盲目同意首次指纹；路由器换机或重置后，独立核实新指纹，再处理旧记录。Windows 的指纹目录是 `%AppData%\ASUS-Port-Opener\host-keys`。Android 的指纹保存在应用私有数据，清除应用数据会清除记录。PuTTY 的 PPK 文件需先转换为 OpenSSH 格式。
 
-### 找不到 iptables
+### SSH 权限与 iptables 检查
 
-v1.0.1 会补齐常见系统路径，并查找可执行的 `iptables`，不再依赖 SSH 登录会话加载配置。若仍找不到，可以在 PowerShell 中先运行 `ssh -p 1025 qlx@192.168.50.1`，登录后执行以下只读命令（将账号与地址替换成你的设置）：
+工具会补齐常见系统路径并查找可执行的 `iptables`。v1.0.2 优先读取 Linux 报告的有效 UID，兼容固件未提供独立 `id` 命令的情形。确认为非 root 或无法判断时均不会修改防火墙。若仍报错，可以在 PowerShell 中先运行 `ssh -p 1025 qlx@192.168.50.1`，登录后执行以下只读命令（将账号与地址替换成你的设置）：
 
 ```sh
 echo "$PATH"
-id
+while read -r key real effective rest; do
+  case "$key" in Uid:) printf '有效 UID: %s\n' "$effective"; break;; esac
+done < /proc/self/status
 ls -l /sbin/iptables /usr/sbin/iptables /bin/iptables /usr/bin/iptables
 iptables --version
 ```

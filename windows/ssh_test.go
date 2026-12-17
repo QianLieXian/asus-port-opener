@@ -148,13 +148,29 @@ func TestSSHEndToEnd(t *testing.T) {
 	if <-executed != "sh -s -- query-all" || <-authn != "key" {
 		t.Fatal("wrong query command or auth")
 	}
-	r.action, r.mode, r.port = "open", "temporary", 28000
+	r.action, r.mode, r.port, r.protocol = "open", "temporary", 28000, "tcp"
 	if _, e = run(r, conf, never); e != nil {
 		t.Fatalf("open: %v", e)
 	}
-	if <-executed != "sh -s -- open 28000 temporary" || <-authn != "key" {
+	if <-executed != "sh -s -- open 28000 temporary tcp" || <-authn != "key" {
 		t.Fatal("wrong open command or auth")
 	}
+	r.protocol = "udp"
+	if _, e = run(r, conf, never); e != nil {
+		t.Fatalf("udp open: %v", e)
+	}
+	if <-executed != "sh -s -- open 28000 temporary udp" || <-authn != "key" {
+		t.Fatal("wrong UDP open command or auth")
+	}
+	r.action = "close"
+	r.selection = []portKey{{"tcp", 28000}, {"udp", 28000}}
+	if _, e = run(r, conf, never); e != nil {
+		t.Fatalf("close: %v", e)
+	}
+	if <-executed != "sh -s -- close tcp:28000 udp:28000" || <-authn != "key" {
+		t.Fatal("wrong close command or auth")
+	}
+
 	pins, e := os.ReadDir(conf)
 	if e != nil || len(pins) != 1 {
 		t.Fatal("expected single pin")

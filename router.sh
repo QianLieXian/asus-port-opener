@@ -54,12 +54,15 @@ TMP=''
 BACKUP=''
 PERSIST_CHANGED=0
 HAD_FILE=0
+TAG=ASUS-Port-Opener-managed
+ACTIVE_LOCK=0
 cleanup() {
     [ -z "$TMP" ] || rm -f "$TMP"
-    rmdir "$LOCK" 2>/dev/null || :
+    if [ "$ACTIVE_LOCK" = 1 ]; then rmdir "$LOCK" 2>/dev/null || :; fi
 }
 lock() {
     mkdir "$LOCK" 2>/dev/null || die 'Another port operation is in progress (or a stale lock exists).'
+    ACTIVE_LOCK=1
     trap cleanup 0
     trap 'exit 1' HUP INT TERM
 }
@@ -67,7 +70,7 @@ IPT=$(find_exe iptables) || die 'Cannot find IPv4 iptables in system directories
 NVRAM=$(find_exe nvram) || NVRAM=''
 euid=$(effective_uid) || die 'Cannot determine the SSH effective UID: /proc/self/status and id are unavailable. No firewall change was made.'
 [ "$euid" = 0 ] || die "SSH session is not root (effective UID $euid). No firewall change was made."
-if [ "$ACTION" = query-all ]; then
+query_all() {
     rules=$("$IPT" -S) || die 'Could not read IPv4 firewall rules.'
     # Walk chains reachable from INPUT only. Rules are displayed as configured,
     # not evaluated for any particular interface, source or packet.
@@ -119,30 +122,141 @@ if [ "$ACTION" = query-all ]; then
             print "匹配规则: " count " 条"
         }') || die 'Could not interpret the IPv4 firewall rule list.'
     printf 'QUERY_ALL=1\n%s\nQUERY_ALL_END=1\n' "$rows"
-    exit 0
-fi
+}
+if [ "$ACTION" = query-all ]; then query_all; exit 0; fi
 "$IPT" -S INPUT >/dev/null || die 'Found iptables, but could not read IPv4 INPUT; check firmware and SSH privileges.'
 if [ "$ACTION" = probe ]; then
     printf 'CONNECTED=1\nIPTABLES=%s\n' "$IPT"
     exit 0
 fi
-PORT=${2-}
-case "$ACTION" in open|query) :;; *) die 'Unknown operation.';; esac
-case "$PORT" in ''|0*|*[!0-9]*) die 'Invalid TCP port.';; esac
-[ "${#PORT}" -le 5 ] && [ "$PORT" -le 65535 ] || die 'TCP port must be 1-65535.'
-MARK="# ASUS-Port-Opener TCP $PORT"
-LEGACY="iptables -C INPUT -p tcp --dport $PORT -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p tcp --dport $PORT -j ACCEPT $MARK"
-boot_dir=${IPT%/*}
-case "$boot_dir" in
-    *[!a-zA-Z0-9_./-]*) boot_dir='' ;;
-esac
-BOOT_PATH="${boot_dir:+$boot_dir:}$SYS_PATH"
-BLOCK="(PATH='$BOOT_PATH'; export PATH; iptables -C INPUT -p tcp --dport $PORT -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p tcp --dport $PORT -j ACCEPT) $MARK"
-has_block() {
-    grep -Fqx "$LEGACY" "$FILE" || grep -Fqx "$BLOCK" "$FILE" ||
-        grep -F "$MARK" "$FILE" | grep -F "iptables -I INPUT 1 -p tcp --dport $PORT -j ACCEPT) $MARK" >/dev/null
+valid_port() {
+    case "$1" in ''|0*|*[!0-9]*) return 1;; esac
+    [ "${#1}" -le 5 ] && [ "$1" -le 65535 ]
 }
-has_rule() { "$IPT" -C INPUT -p tcp --dport "$PORT" -j ACCEPT 2>/dev/null; }
+set_rule() {
+    PORT=$1
+    PROTO=$2
+    MARK="# ASUS-Port-Opener $PROTO $PORT"
+    SUFFIX="iptables -I INPUT 1 -p $PROTO --dport $PORT -m comment --comment $TAG -j ACCEPT) $MARK"
+    LEGACY=''
+    LEGACY_SUFFIX=''
+    if [ "$PROTO" = tcp ]; then
+        LEGACY="iptables -C INPUT -p tcp --dport $PORT -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p tcp --dport $PORT -j ACCEPT # ASUS-Port-Opener TCP $PORT"
+        LEGACY_SUFFIX="iptables -I INPUT 1 -p tcp --dport $PORT -j ACCEPT) # ASUS-Port-Opener TCP $PORT"
+    fi
+    boot_dir=${IPT%/*}
+    case "$boot_dir" in *[!a-zA-Z0-9_./-]*) boot_dir='';; esac
+    BOOT_PATH="${boot_dir:+$boot_dir:}$SYS_PATH"
+    BLOCK="(PATH='$BOOT_PATH'; export PATH; iptables -C INPUT -p $PROTO --dport $PORT -m comment --comment $TAG -j ACCEPT 2>/dev/null || $SUFFIX"
+}
+# Identify the complete generated line, never a free-form comment substring.
+edit_blocks() {
+    awk -v new="$BLOCK" -v tail="$SUFFIX" -v old="$LEGACY" -v legacy="$LEGACY_SUFFIX" -v mode="$1" '
+        function generated(s, ending, prefix, q, body) {
+            if (ending == "" || length(s) <= length(ending) || substr(s,length(s)-length(ending)+1)!=ending) return 0
+            if (ending==tail) prefix="; export PATH; iptables -C INPUT -p " proto " --dport " port " -m comment --comment ASUS-Port-Opener-managed -j ACCEPT 2>/dev/null || "
+            else prefix="; export PATH; iptables -C INPUT -p tcp --dport " port " -j ACCEPT 2>/dev/null || "
+            s=substr(s,1,length(s)-length(ending))
+            q=sprintf("%c",39)
+            body=substr(s,8,length(s)-length(prefix)-8)
+            return substr(s,1,7)=="(PATH=" q && substr(s,length(s)-length(prefix)+1)==prefix &&
+                substr(s,length(s)-length(prefix),1)==q && body ~ /^[[:alnum:]_.:\/-]+$/
+        }
+        NR==1 && mode=="replace" { print; print new; next }
+        $0==new || (old!="" && $0==old) || generated($0,tail) || generated($0,legacy) { hits++; next }
+        mode!="check" { print }
+        END { if (mode=="check" && !hits) exit 3 }
+    ' proto="$PROTO" port="$PORT" "$FILE"
+}
+has_block() { edit_blocks check; }
+iptables_rule() {
+    op=$1
+    case "$op" in -I) set -- -I INPUT 1;; *) set -- "$op" INPUT;; esac
+    "$IPT" "$@" -p "$PROTO" --dport "$PORT" -m comment --comment "$TAG" -j ACCEPT
+}
+has_rule() { iptables_rule -C 2>/dev/null; }
+plain_rule() { "$IPT" -C INPUT -p "$PROTO" --dport "$PORT" -j ACCEPT 2>/dev/null; }
+
+rollback_close_file() {
+    if [ -n "$CLOSE_BACKUP" ]; then
+        cp -p "$CLOSE_BACKUP" "$TMP" && mv -f "$TMP" "$FILE" || die 'Could not restore startup configuration; inspect the firewall-start backup.'
+    fi
+}
+close_one() {
+    entry=$1
+    set_rule "${entry#*:}" "${entry%%:*}"
+    if [ "$PROTO" = tcp ] && { ! valid_port "$ssh_server_port" || [ "$PORT" = "$ssh_server_port" ] || [ "$PORT" = 22 ]; }; then
+        printf 'UNAVAILABLE=%s ssh-protected\n' "$entry"; return
+    fi
+    has_rule
+    availability=$?
+    case "$availability" in
+        0) :;;
+        1) printf 'UNAVAILABLE=%s not-app-managed\n' "$entry"; return;;
+        *) printf 'UNAVAILABLE=%s cannot-confirm-removal\n' "$entry"; return;;
+    esac
+    # Do not remove an active rule if a boot hook cannot be inspected safely.
+    if [ -L "$SCRIPTS" ] || [ -L "$FILE" ] || { [ -e "$FILE" ] && { [ ! -f "$FILE" ] || [ ! -r "$FILE" ]; }; }; then
+        printf 'UNAVAILABLE=%s boot-hook-unreadable\n' "$entry"; return
+    fi
+    CLOSE_BACKUP=''
+    TMP=''
+    if [ -f "$FILE" ]; then
+        # Distinguish our no-match (3) from an awk read or execution failure.
+        edit_blocks check
+        hook=$?
+        case "$hook" in
+            0)
+                CLOSE_BACKUP=$(mktemp "$SCRIPTS/firewall-start.apo-backup.XXXXXX") || die 'Cannot prepare backup.'
+                cp -p "$FILE" "$CLOSE_BACKUP" || die 'Cannot back up existing firewall-start.'
+                TMP=$(mktemp "$SCRIPTS/.firewall-start.apo.XXXXXX") || die 'Cannot prepare firewall-start update.'
+                cp -p "$FILE" "$TMP" || die 'Cannot preserve firewall-start permissions.'
+                edit_blocks remove > "$TMP" && sh -n "$TMP" && mv -f "$TMP" "$FILE" || die 'Could not remove the startup rule; no live rule was deleted.'
+                ;;
+            3) :;;
+            *) die 'Could not inspect the startup hook; no live rule was deleted.';;
+        esac
+    fi
+    removed=0
+    while has_rule; do
+        if [ "$removed" -ge 128 ] || ! iptables_rule -D; then
+            rollback_close_file
+            printf 'UNAVAILABLE=%s delete-failed\n' "$entry"; return
+        fi
+        removed=$((removed+1))
+    done
+    # Read the exact match again; do not convert unexpected errors to success.
+    has_rule
+    rc=$?
+    if [ "$rc" -ne 1 ]; then
+        rollback_close_file
+        printf 'UNAVAILABLE=%s cannot-confirm-removal\n' "$entry"; return
+    fi
+    TMP=''
+    printf 'CLOSED=%s\n' "$entry"
+    if [ -n "$CLOSE_BACKUP" ]; then printf 'BACKUP=%s\n' "$CLOSE_BACKUP"; fi
+}
+if [ "$ACTION" = close ]; then
+    shift
+    [ "$#" -ge 1 ] && [ "$#" -le 128 ] || die 'Choose 1 to 128 rules.'
+    seen=' '
+    for entry do
+        case "$entry" in tcp:*|udp:*) valid_port "${entry#*:}" || die 'Invalid port in selection.';; *) die 'Invalid protocol in selection.';; esac
+        case "$seen" in *" $entry "*) die 'Duplicate port in selection.';; esac
+        seen="$seen$entry "
+    done
+    # Dropbear server address/port, not the client-side port.
+    ssh_server_port=$(set -f; set -- ${SSH_CONNECTION-}; printf '%s' "${4-}")
+    lock
+    for entry do close_one "$entry"; done
+    printf 'CLOSE_DONE=1\n'
+    query_all
+    exit 0
+fi
+case "$ACTION" in open|query) :;; *) die 'Unknown operation.';; esac
+valid_port "${2-}" || die 'Port must be 1-65535.'
+case "${4-tcp}" in tcp|udp) :;; *) die 'Unknown protocol.';; esac
+set_rule "$2" "${4-tcp}"
 read_live() {
     has_rule
     rc=$?
@@ -161,12 +275,15 @@ persist_state() {
 }
 report() {
     live=$(read_live) || exit 1
-    printf 'PORT=%s\nLIVE=%s\nPERSISTENT=%s\n' "$PORT" "$live" "$(persist_state)"
+    printf 'PORT=%s\nLIVE=%s\nPERSISTENT=%s\nPROTOCOL=%s\n' "$PORT" "$live" "$(persist_state)" "$PROTO"
 }
 if [ "$ACTION" = query ]; then report; exit 0; fi
 MODE=${3-}
 case "$MODE" in temporary|persistent) :;; *) die 'Unknown persistence mode.';; esac
 lock
+if ! has_rule && plain_rule; then
+    die 'An untagged rule already allows this exact port. It was not adopted or duplicated; use its original settings to change it.'
+fi
 restore_file() {
     if [ "$PERSIST_CHANGED" = 1 ]; then
         if [ "$HAD_FILE" = 1 ]; then
@@ -200,10 +317,7 @@ if [ "$MODE" = persistent ]; then
         if [ ! -s "$FILE" ]; then
             printf '#!/bin/sh\n%s\n' "$BLOCK" > "$TMP" || die 'Cannot write firewall-start.'
         elif ! grep -Fqx "$BLOCK" "$FILE"; then
-            # Replace precisely this tool's older rule for the same port, never unrelated shell lines.
-            { printf '%s\n%s\n' "$first" "$BLOCK" &&
-                tail -n +2 "$FILE" | awk -v old="$LEGACY" -v tail="iptables -I INPUT 1 -p tcp --dport $PORT -j ACCEPT) $MARK" '$0 != old && !(index($0,"(PATH=")==1 && substr($0,length($0)-length(tail)+1)==tail)'; } > "$TMP" ||
-                die 'Cannot write firewall-start.'
+            edit_blocks replace > "$TMP" || die 'Cannot write firewall-start.'
         fi
         chmod u+x "$TMP" && sh -n "$TMP" || die 'firewall-start did not pass syntax verification.'
         mv -f "$TMP" "$FILE" || die 'Cannot install updated firewall-start.'
@@ -226,7 +340,7 @@ restore_setting() {
 }
 live=$(read_live) || { restore_file; restore_setting; exit 1; }
 if [ "$live" = 0 ]; then
-    if ! "$IPT" -I INPUT 1 -p tcp --dport "$PORT" -j ACCEPT; then
+    if ! iptables_rule -I; then
         restore_file
         if [ "$MODE" = persistent ] && [ "${old_setting-1}" != 1 ]; then
             ("$NVRAM" set "jffs2_scripts=$old_setting" && "$NVRAM" commit) >/dev/null 2>&1 || :

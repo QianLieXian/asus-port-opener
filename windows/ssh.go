@@ -22,6 +22,8 @@ var script []byte
 type request struct {
 	host, login, password, key, passphrase, action, mode string
 	sshPort, port                                        int
+	protocol                                             string
+	selection                                            []portKey
 }
 
 func portNumber(s string) (int, error) {
@@ -47,11 +49,29 @@ func command(r request) (string, error) {
 	if r.action == "query" {
 		return "sh -s -- query-all", nil
 	}
+	if r.action == "close" {
+		if len(r.selection) == 0 || len(r.selection) > 128 {
+			return "", errors.New("每次可关闭 1–128 条应用规则")
+		}
+		seen := map[portKey]bool{}
+		keys := make([]string, 0, len(r.selection))
+		for _, k := range r.selection {
+			if (k.protocol != "tcp" && k.protocol != "udp") || k.port < 1 || k.port > 65535 || (k.protocol == "tcp" && (k.port == r.sshPort || k.port == 22)) || seen[k] {
+				return "", errors.New("选择包含无效、重复或受保护规则")
+			}
+			seen[k] = true
+			keys = append(keys, k.String())
+		}
+		return "sh -s -- close " + strings.Join(keys, " "), nil
+	}
 	if r.port < 1 || r.port > 65535 {
 		return "", errors.New("目标端口无效")
 	}
 	if r.action == "open" && (r.mode == "temporary" || r.mode == "persistent") {
-		return fmt.Sprintf("sh -s -- open %d %s", r.port, r.mode), nil
+		if r.protocol != "tcp" && r.protocol != "udp" {
+			return "", errors.New("协议必须是 TCP 或 UDP")
+		}
+		return fmt.Sprintf("sh -s -- open %d %s %s", r.port, r.mode, r.protocol), nil
 	}
 	return "", errors.New("未识别的操作")
 }
@@ -166,7 +186,7 @@ func run(r request, pinRoot string, approve func(string, string) bool) (string, 
 	}
 	defer s.Close()
 	stdout, stderr := &output{limit: 64 << 10}, &output{limit: 16 << 10}
-	if r.action == "query" {
+	if r.action == "query" || r.action == "close" {
 		stdout.limit = 2 << 20
 	}
 	s.Stdin = bytes.NewReader(script)

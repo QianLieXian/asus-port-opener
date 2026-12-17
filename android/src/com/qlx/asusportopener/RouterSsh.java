@@ -55,10 +55,11 @@ final class RouterSsh {
             c.connect(8000);
             ByteArrayOutputStream data = new ByteArrayOutputStream();
             byte[] buf = new byte[4096];
+            int outputLimit = command.equals("sh -s -- query-all")||command.startsWith("sh -s -- close ")?2*1024*1024:64*1024;
             long deadline = android.os.SystemClock.elapsedRealtime()+25000;
             while(!canceled) {
-                drain(out,data,buf);
-                drain(err,data,buf);
+                drain(out,data,buf,outputLimit);
+                drain(err,data,buf,outputLimit);
                 if(c.isClosed() && out.available()==0 && err.available()==0)
                     return new Result(c.getExitStatus(), new String(data.toByteArray(),StandardCharsets.UTF_8));
                 if(android.os.SystemClock.elapsedRealtime()>deadline) throw new IOException("路由器执行超时。若已提交开放操作，请先查询状态再重试。");
@@ -75,11 +76,11 @@ final class RouterSsh {
         }
     }
 
-    private static void drain(InputStream in, ByteArrayOutputStream out, byte[] b) throws IOException {
+    private static void drain(InputStream in, ByteArrayOutputStream out, byte[] b,int limit) throws IOException {
         int reads=0;
         while (in != null && in.available()>0 && reads++ < 64) {
             int n=in.read(b,0,Math.min(b.length,in.available())); if(n<=0) break;
-            if(out.size()+n>64*1024) throw new IOException("路由器返回内容超出上限");
+            if(out.size()+n>limit) throw new IOException("路由器返回内容超出上限");
             out.write(b,0,n);
         }
     }

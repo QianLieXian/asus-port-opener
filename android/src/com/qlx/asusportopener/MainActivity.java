@@ -23,6 +23,10 @@ public final class MainActivity extends Activity {
     private TextView status, detail, keyLabel;
     private Button open, query, probe, keyPicker;
     private Switch persist;
+    private Spinner openProtocol;
+    private int querySshPort;
+    private String queryRouter, queryUser;
+    private Uri queryKey;
     private Uri keyUri;
     private RouterSsh running;
     private volatile boolean destroyed;
@@ -55,7 +59,7 @@ public final class MainActivity extends Activity {
         add(form,hero,0);
         TextView brand=label("ASUS ROUTER  /  SSH",12,0xfface6da); brand.setLetterSpacing(.08f); add(hero,brand,0);
         add(hero,heavy("路由端口助手",27,0xffffffff),6);
-        add(hero,label("查状态，或一键放行路由器自身的 TCP 端口。",14,0xffd5eee8),6);
+        add(hero,label("查状态，或一键放行路由器自身的 TCP / UDP 端口。",14,0xffd5eee8),6);
 
         LinearLayout conn=panel("路由器连接",form,13);
         host=field(conn,"地址","192.168.50.1",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI);
@@ -72,12 +76,14 @@ public final class MainActivity extends Activity {
         });
 
         LinearLayout action=panel("端口操作",form,13);
-        targetPort=field(action,"目标 TCP 端口","28000",InputType.TYPE_CLASS_NUMBER);
+        targetPort=field(action,"目标端口","28000",InputType.TYPE_CLASS_NUMBER);
+        add(action,label("开放协议",12,SECOND),8);
+        openProtocol=protocolPicker(false); add(action,openProtocol,2);
         persist=new Switch(this); persist.setText("写入持久规则"); persist.setTextColor(INK); persist.setChecked(false);
         persist.setSaveEnabled(false);
         add(action,persist,7);
         add(action,label("默认临时放行；持久模式需路由器启用 JFFS 自定义脚本。不是局域网设备的端口转发。",12,SECOND),5);
-        open=button("连接并开放 TCP 端口",true); add(action,open,10);
+        open=button("连接并开放端口",true); add(action,open,10);
         LinearLayout buttons=new LinearLayout(this); buttons.setOrientation(LinearLayout.HORIZONTAL); add(action,buttons,7);
         query=button("查询全部端口",false); probe=button("测试 SSH",false);
         buttons.addView(query,new LinearLayout.LayoutParams(0,dp(47),1));
@@ -116,26 +122,27 @@ public final class MainActivity extends Activity {
             username=user.getText().toString().trim();
             if(username.isEmpty()||username.length()>128) throw new IllegalArgumentException("请输入路由器的 SSH 用户名");
             servicePort="open".equals(operation)?Endpoint.port(targetPort.getText().toString()):0;
-            command=Endpoint.command(operation,servicePort,persist.isChecked());
+            command=Endpoint.command(operation,servicePort,persist.isChecked(), openProtocol.getSelectedItemPosition()==0?"tcp":"udp");
             if(keyUri==null && secret.length()==0) throw new IllegalArgumentException("请输入 SSH 密码，或选择私钥文件");
         }catch(IllegalArgumentException e){report("请检查输入",e.getMessage());return;}
         final boolean permanent=persist.isChecked();
         if("open".equals(operation) && permanent) {
             new AlertDialog.Builder(this).setTitle("写入持久开放规则？")
-                .setMessage("将开放 TCP "+servicePort+"，并写入启动脚本；路由器重启后仍可能保持开放。")
+                .setMessage("将开放 "+openProtocol.getSelectedItem()+" "+servicePort+"，并写入启动脚本；路由器重启后仍可能保持开放。")
                 .setNegativeButton("取消",null).setPositiveButton("确定开放",(d,w)->start(router,port,username,operation,command,servicePort)).show();
         } else start(router,port,username,operation,command,servicePort);
     }
 
     private void start(String router,int port,String username,String operation,String command,int servicePort){
         if(busy || destroyed)return;
-        final Uri selected=keyUri;
+        final Uri selected="close".equals(operation)?queryKey:keyUri;
         final char[] chars=new char[secret.length()];
         secret.getText().getChars(0,chars.length,chars,0);
         ByteBuffer encoded=StandardCharsets.UTF_8.encode(CharBuffer.wrap(chars));
         final byte[] password=new byte[encoded.remaining()]; encoded.get(password);
         if(encoded.hasArray()) Arrays.fill(encoded.array(),(byte)0);
         Arrays.fill(chars,'\0'); secret.getText().clear();
+        if("query".equals(operation)){querySshPort=port; queryRouter=router; queryUser=username; queryKey=selected;}
         setBusy(true); report("正在连接…",router+":"+port);
         RouterSsh client=new RouterSsh(getSharedPreferences("router-host-pins",MODE_PRIVATE)); running=client;
         worker.execute(()->{
@@ -146,13 +153,13 @@ public final class MainActivity extends Activity {
                 RouterSsh.Result result=client.run(router,port,username,password,privateKey,command,script,
                         fingerprint->confirmFingerprint(router,port,fingerprint));
                 String raw=result.output.replaceAll("[\\p{Cntrl}&&[^\\n\\r\\t]]","").trim();
-                main(()->render(operation,servicePort,result.status,raw));
+                main(()->{running=null; setBusy(false); render(operation,servicePort,result.status,raw);});
             }catch(Exception e) {
                 String cause=e.getMessage()==null?e.getClass().getSimpleName():e.getMessage();
                 if(cause.toLowerCase(java.util.Locale.ROOT).contains("hostkey has been changed"))
                     cause="主机密钥已改变，连接已拒绝。请在路由器侧核实，不能在这里覆盖原记录。";
                 final String safe=cause;
-                main(()->{report("操作未确认成功",safe); if("query".equals(operation)) showRules(null,safe);});
+                main(()->{report("操作未确认成功",safe); if("query".equals(operation)||"close".equals(operation)) showRules(null,safe);});
             }finally {
                 Arrays.fill(password,(byte)0); if(privateKey!=null)Arrays.fill(privateKey,(byte)0);
                 main(()->{running=null; setBusy(false);});
@@ -177,13 +184,13 @@ public final class MainActivity extends Activity {
     }
 
     private void render(String operation,int p,int code,String raw){
-        if(code!=0){String msg=raw.isEmpty()?"没有返回详细信息。":raw; report("路由器返回错误 · "+code,msg); if("query".equals(operation)) showRules(null,"路由器返回错误 · "+code+"\n"+msg); return;}
+        if(code!=0){String msg=raw.isEmpty()?"没有返回详细信息。":raw.substring(0,Math.min(raw.length(),8000)); report("路由器返回错误 · "+code,msg); if("query".equals(operation)||"close".equals(operation)) showRules(null,"路由器返回错误 · "+code+"\n"+msg); return;}
         if("probe".equals(operation)){
             boolean ok=match(raw,"CONNECTED","1");
             report(ok?"SSH 已连接":"SSH 返回未确认",raw);
             return;
         }
-        if("query".equals(operation)) {
+        if("query".equals(operation)||"close".equals(operation)) {
             String normalized=raw.replace("\r\n","\n");
             String start="QUERY_ALL=1\n", end="\nQUERY_ALL_END=1";
             int from=normalized.indexOf(start);
@@ -191,16 +198,27 @@ public final class MainActivity extends Activity {
             if(to<from+start.length() || from<0) {report("未收到完整的端口列表","请重试查询。"); showRules(null,"未收到完整的端口列表。"+(raw.isEmpty()?"":"\n"+raw)); return;}
             report("查询完成","已在独立页面显示入站放行规则。");
             showRules(normalized.substring(from+start.length(),to),null);
+            if("close".equals(operation)){
+                int removed=0, unavailable=0;
+                StringBuilder notes=new StringBuilder();
+                for(String line:normalized.substring(0,from).split("\\n")){
+                    if(line.startsWith("CLOSED=")) removed++;
+                    if(line.startsWith("UNAVAILABLE=")){ unavailable++; notes.append(explainUnavailable(line.substring(12))).append('\n'); }
+                }
+                String summary=match(normalized,"CLOSE_DONE","1") ? "已移除 "+removed+" 项，无法移除 "+unavailable+" 项。"
+                    : "没有收到操作完成确认，请检查刷新后的规则。";
+                new AlertDialog.Builder(this).setTitle("关闭结果").setMessage(summary+"\n仅移除本工具规则，不保证端口已被阻断。"+(notes.length()==0?"":"\n\n"+notes)).setPositiveButton("知道了",null).show();
+            }
             return;
         }
         String live=value(raw,"LIVE");
         String persisted=value(raw,"PERSISTENT");
-        boolean consistent=Integer.toString(p).equals(value(raw,"PORT"));
+        boolean consistent=Integer.toString(p).equals(value(raw,"PORT")) && value(raw,"PROTOCOL").equals(openProtocol.getSelectedItemPosition()==0?"tcp":"udp");
         if(!consistent || (!"1".equals(live)&&!"0".equals(live))){
             report("返回结果无法确认",raw); return;
         }
         String pstate="1".equals(persisted)?"已写入启动规则":"0".equals(persisted)?"没有持久规则":"disabled".equals(persisted)?"持久功能不可用":"未知";
-        report(("1".equals(live)?"已开放":"未开放")+" · TCP "+p,"当前："+("1".equals(live)?"已放行":"未放行")+"\n持久："+pstate+(raw.isEmpty()?"":"\n\n"+raw));
+        report(("1".equals(live)?"已开放":"未开放")+" · "+openProtocol.getSelectedItem()+" "+p,"当前："+("1".equals(live)?"已放行":"未放行")+"\n持久："+pstate+(raw.isEmpty()?"":"\n\n"+raw));
     }
     private void showRules(String data,String error) {
         android.view.inputmethod.InputMethodManager ime=(android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE);
@@ -220,6 +238,7 @@ public final class MainActivity extends Activity {
         String content=error==null?data:error;
         copy.setOnClickListener(v->{
             android.content.ClipboardManager clipboard=(android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
+            if(content.length()>200000){Toast.makeText(this,"结果太长，不能一次复制。可在单条规则详情中查看。",Toast.LENGTH_LONG).show();return;}
             if(clipboard!=null) clipboard.setPrimaryClip(ClipData.newPlainText("入站放行规则",content));
             if(Build.VERSION.SDK_INT<33) Toast.makeText(this,"已复制",Toast.LENGTH_SHORT).show();
         });
@@ -240,7 +259,14 @@ public final class MainActivity extends Activity {
             }
             add(results,label("IPv4 INPUT · 默认策略 "+policy+" · 不代表公网可达",12,SECOND),10);
             EditText search=field(results,"筛选规则","",InputType.TYPE_CLASS_TEXT);
-            search.setHint("端口、TCP / UDP、链或来源");
+            search.setHint("端口、链或来源");
+            Spinner protoFilter=protocolPicker(true); add(results,protoFilter,3);
+            java.util.LinkedHashSet<String> selected=new java.util.LinkedHashSet<>();
+            Button selectAll=button("全选可关闭",false), close=button("关闭所选 (0)",true);
+            LinearLayout operations=new LinearLayout(this); add(results,operations,4);
+            operations.addView(selectAll,new LinearLayout.LayoutParams(0,dp(48),1));
+            operations.addView(close,new LinearLayout.LayoutParams(0,dp(48),1)); close.setEnabled(false);
+            Runnable selection=()->{close.setText("关闭所选 ("+selected.size()+")"); close.setEnabled(!selected.isEmpty()&&!busy);};
             search.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
             TextView count=label("",12,SECOND); add(results,count,8);
             FrameLayout body=new FrameLayout(this);
@@ -262,11 +288,25 @@ public final class MainActivity extends Activity {
                         row=new LinearLayout(MainActivity.this); row.setOrientation(LinearLayout.VERTICAL);
                         row.setPadding(dp(12),dp(8),dp(16),dp(8));
                         row.setBackground(shape(0xffffffff,BORDER,10));
-                        add(row,heavy("",15,TEAL),0); TextView raw=label("",12,SECOND);
+                        CheckBox check=new CheckBox(MainActivity.this); check.setTextColor(TEAL);
+                        check.setMinHeight(dp(32)); add(row,check,0); TextView raw=label("",12,SECOND);
                         raw.setMaxLines(2); raw.setEllipsize(android.text.TextUtils.TruncateAt.END); add(row,raw,1);
                     }
                     String[] item=visible.get(pos);
-                    ((TextView)row.getChildAt(0)).setText(item[0]);
+                    CheckBox check=(CheckBox)row.getChildAt(0);
+                    String id=managedRule(item,querySshPort);
+                    check.setText(item[0]+(id==null?" · 不可关闭":""));
+                    check.setOnCheckedChangeListener(null);
+                    check.setChecked(id!=null&&selected.contains(id));
+                    check.setOnClickListener(v->{
+                        if(id==null){check.setChecked(false); Toast.makeText(MainActivity.this,"只可关闭本工具创建的独立端口规则，SSH 端口不允许关闭。",Toast.LENGTH_SHORT).show(); return;}
+                        if(check.isChecked()){
+                            if(selected.size()>=128){check.setChecked(false); Toast.makeText(MainActivity.this,"每次最多选择 128 项",Toast.LENGTH_SHORT).show();return;}
+                            selected.add(id);
+                        }else selected.remove(id);
+                        selection.run(); notifyDataSetChanged();
+                    });
+                    row.setOnClickListener(v->new AlertDialog.Builder(MainActivity.this).setTitle(item[0]).setMessage(item[1]).setPositiveButton("关闭",null).show());
                     ((TextView)row.getChildAt(1)).setText(item[1]);
                     return row;
                 }
@@ -279,7 +319,11 @@ public final class MainActivity extends Activity {
             Runnable filter=()->{
                 String q=search.getText().toString().trim().toLowerCase(java.util.Locale.ROOT);
                 visible.clear();
-                for(String[] item:all) if(matchesRule(item,q))visible.add(item);
+                int mode=protoFilter.getSelectedItemPosition();
+                for(String[] item:all) if((mode==0||item[0].startsWith(mode==1?"TCP ":"UDP "))&&matchesRule(item,q))visible.add(item);
+                java.util.HashSet<String> visibleIds=new java.util.HashSet<>();
+                for(String[] item:visible){String rule=managedRule(item,querySshPort); if(rule!=null)visibleIds.add(rule);}
+                selected.retainAll(visibleIds); selection.run();
                 count.setText(visible.size()+" / "+all.size()+" 条规则 · 点按查看原文");
                 empty.setText(all.isEmpty()?"未发现明确指定目标端口的放行规则":"没有匹配的规则");
                 adapter.notifyDataSetChanged(); if(!visible.isEmpty()) list.setSelection(0);
@@ -289,9 +333,87 @@ public final class MainActivity extends Activity {
                 public void onTextChanged(CharSequence s,int a,int b,int c){filter.run();}
                 public void afterTextChanged(android.text.Editable e){}
             });
+            protoFilter.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener(){
+                public void onItemSelected(AdapterView<?> parent,View v,int pos,long id){filter.run();}
+                public void onNothingSelected(AdapterView<?> parent){}
+            });
+            selectAll.setOnClickListener(v->{
+                java.util.LinkedHashSet<String> possible=new java.util.LinkedHashSet<>();
+                for(String[] item:visible){String rule=managedRule(item,querySshPort); if(rule!=null)possible.add(rule);}
+                if(selected.size()==Math.min(128,possible.size())){selected.clear();}
+                else for(String[] item:visible){String rule=managedRule(item,querySshPort); if(rule!=null)selected.add(rule); if(selected.size()>=128)break;}
+                selection.run(); adapter.notifyDataSetChanged();
+                if(selected.size()==128) Toast.makeText(this,"已选择最多 128 项",Toast.LENGTH_SHORT).show();
+            });
+            close.setOnClickListener(v->confirmClose(selected));
             filter.run();
         }
         setContentView(results); results.requestFocus();
+    }
+
+    private static String explainUnavailable(String outcome){
+        int at=outcome.indexOf(' ');
+        if(at<0)return outcome;
+        String rule=outcome.substring(0,at).toUpperCase(java.util.Locale.ROOT), reason=outcome.substring(at+1);
+        switch(reason){
+            case "ssh-protected": reason="SSH 端口受保护"; break;
+            case "not-app-managed": reason="不是本工具创建的规则，或规则已不存在"; break;
+            case "boot-hook-unreadable": reason="无法读取路由器的启动脚本"; break;
+            case "delete-failed": reason="路由器未能删除规则"; break;
+            case "cannot-confirm-removal": reason="无法确认规则已移除"; break;
+        }
+        return rule+" · "+reason;
+    }
+
+    private Spinner protocolPicker(boolean all){
+        Spinner spinner=new Spinner(this);
+        ArrayAdapter<String> labels=new ArrayAdapter<>(this,android.R.layout.simple_spinner_item,
+            all?new String[]{"全部协议","TCP","UDP"}:new String[]{"TCP","UDP"});
+        labels.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        spinner.setAdapter(labels); spinner.setMinimumHeight(dp(40));
+        return spinner;
+    }
+
+    private static final java.util.regex.Pattern RULE_TOKEN=java.util.regex.Pattern.compile("\"(?:[^\"\\\\]|\\\\.)*\"|[^\\s\"]+");
+    private static boolean isManagedComment(String raw){
+        java.util.regex.Matcher token=RULE_TOKEN.matcher(raw);
+        while(token.find()) if("--comment".equals(token.group())&&token.find()){
+            String value=token.group();
+            return "ASUS-Port-Opener-managed".equals(value)||"\"ASUS-Port-Opener-managed\"".equals(value);
+        }
+        return false;
+    }
+
+    private static String managedRule(String[] item,int sshPort){
+        if(!isManagedComment(item[1]))return null;
+        String header=item[0];
+        int end=header.indexOf(' ',4);
+        String number=header.substring(4,end<0?header.length():end);
+        if(!number.matches("[0-9]{1,5}"))return null;
+        int port=Integer.parseInt(number);
+        return port<1||port>65535||(header.startsWith("TCP ")&&(port==sshPort||port==22))?null:header.substring(0,3).toLowerCase(java.util.Locale.ROOT)+":"+port;
+    }
+
+    private void confirmClose(java.util.Collection<String> selected){
+        if(busy||selected.isEmpty()||queryRouter==null||queryUser==null)return;
+        String command=Endpoint.close(selected);
+        String router=queryRouter;
+        String username=queryUser;
+        int ssh=querySshPort;
+        EditText auth=new EditText(this);
+        auth.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        auth.setSaveEnabled(false); auth.setHint(queryKey==null?"SSH 密码":"私钥口令（可留空）");
+        AlertDialog d=new AlertDialog.Builder(this).setTitle("关闭 "+selected.size()+" 项规则？")
+            .setMessage("路由器："+router+":"+ssh+"\n仅移除本工具添加的规则；其他防火墙规则和默认策略不变。")
+            .setView(auth).setNegativeButton("取消",null).setPositiveButton("确认移除",null).create();
+        d.setOnDismissListener(x->auth.getText().clear()); d.show();
+        d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+            if(busy)return;
+            if(queryKey==null&&auth.length()==0){auth.setError("请输入 SSH 密码");return;}
+            secret.setText(auth.getText());
+            start(router,ssh,username,"close",command,0);
+            d.dismiss();
+        });
     }
 
     private static boolean matchesRule(String[] item,String query){
@@ -346,7 +468,8 @@ public final class MainActivity extends Activity {
     private void report(String s,String d){status.setText(s);detail.setText(d);}
     private void setBusy(boolean b){
         busy=b; open.setEnabled(!b); query.setEnabled(!b); probe.setEnabled(!b); keyPicker.setEnabled(!b);
-        persist.setEnabled(!b);
+        persist.setEnabled(!b); openProtocol.setEnabled(!b);
+        host.setEnabled(!b); sshPort.setEnabled(!b); user.setEnabled(!b); secret.setEnabled(!b); targetPort.setEnabled(!b);
     }
     private int dp(float value){return (int)(value*getResources().getDisplayMetrics().density+.5f);}
     private TextView label(String text,int size,int color){TextView t=new TextView(this);t.setText(text);t.setTextSize(size);t.setTextColor(color);return t;}

@@ -29,7 +29,10 @@ var (
 	prompts  = make(chan approval, 1)
 )
 
-type completion struct{ text, failure, action string }
+type completion struct {
+	text, failure, action string
+	session               request
+}
 type approval struct {
 	host, fp string
 	answer   chan bool
@@ -116,11 +119,24 @@ func appCall(hwnd uintptr, action string) {
 			return
 		}
 	}
-	r := request{host: strings.TrimSpace(txt(1)), login: strings.TrimSpace(txt(3)), password: txt(4), key: strings.TrimSpace(txt(5)), passphrase: txt(6), action: action, mode: "temporary", sshPort: ss, port: p}
+	r := request{host: strings.TrimSpace(txt(1)), login: strings.TrimSpace(txt(3)), password: txt(4), key: strings.TrimSpace(txt(5)), passphrase: txt(6), action: action, mode: "temporary", sshPort: ss, port: p, protocol: "tcp"}
+	if i, _, _ := send.Call(controls[14], 0x147, 0, 0); i == 1 {
+		r.protocol = "udp"
+	}
 	if check, _, _ := send.Call(controls[8], 0xF0, 0, 0); check == 1 {
 		r.mode = "persistent"
 	}
+	startRequest(hwnd, r)
+}
+func startRequest(hwnd uintptr, r request) {
+	if working {
+		return
+	}
+	action := r.action
 	working = true
+	if results != nil {
+		results.buttons()
+	}
 	for _, i := range []int{9, 10, 11} {
 		u.NewProc("EnableWindow").Call(controls[i], 0)
 	}
@@ -135,8 +151,8 @@ func appCall(hwnd uintptr, action string) {
 			}
 			return <-a.answer
 		})
-		if action == "query" {
-			c := completion{text: result, action: action}
+		if action == "query" || action == "close" {
+			c := completion{text: result, action: action, session: r}
 			if err != nil {
 				c.failure = err.Error()
 			}
@@ -197,11 +213,19 @@ func wndProc(hwnd uintptr, id uint32, w, l uintptr) uintptr {
 			} else {
 				display("查询失败。请在独立窗口查看错误详情。")
 			}
-			showResults(hwnd, completed.text, completed.failure)
+			showResults(hwnd, completed.text, completed.failure, completed.session)
+		} else if completed.action == "close" {
+			if results != nil {
+				results.applyClose(completed)
+			}
+			display("关闭操作已返回。请在独立规则窗口查看结果。")
 		} else {
 			display(completed.text)
 		}
 		working = false
+		if results != nil {
+			results.buttons()
+		}
 		for _, i := range []int{9, 10, 11} {
 			u.NewProc("EnableWindow").Call(controls[i], 1)
 		}
@@ -258,7 +282,11 @@ func main() {
 	label("密码与私钥任选；填写私钥时可同时提供口令。", 143, 223, 457)
 	label("目标端口", 24, 263, 110)
 	field("28000", 7, 143, 258, 112, 0)
-	ctl(window, "BUTTON", "持久保存（重启后保留）", 8, 274, 258, 317, 28, 0x00010003)
+	combo := ctl(window, "COMBOBOX", "", 14, 265, 257, 88, 120, 0x210003)
+	send.Call(combo, 0x143, 0, uintptr(unsafe.Pointer(utf("TCP"))))
+	send.Call(combo, 0x143, 0, uintptr(unsafe.Pointer(utf("UDP"))))
+	send.Call(combo, 0x14E, 0, 0)
+	ctl(window, "BUTTON", "持久保存（重启后保留）", 8, 368, 258, 230, 28, 0x00010003)
 	label("默认临时开放；只调整路由器自身入站防火墙，不转发到内网。", 24, 293, 576)
 	ctl(window, "BUTTON", "测试连接", 9, 24, 327, 99, 37, 0x00010000)
 	ctl(window, "BUTTON", "查询全部端口", 10, 133, 327, 130, 37, 0x00010000)
@@ -286,7 +314,9 @@ func main() {
 					}
 				}
 				if m.id == 0x100 && m.w == 0x1B {
-					u.NewProc("DestroyWindow").Call(target)
+					if !working {
+						u.NewProc("DestroyWindow").Call(target)
+					}
 					continue
 				}
 			}

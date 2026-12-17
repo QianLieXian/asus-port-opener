@@ -77,7 +77,7 @@ public final class MainActivity extends Activity {
         add(action,label("默认临时放行；持久模式需路由器启用 JFFS 自定义脚本。不是局域网设备的端口转发。",12,SECOND),5);
         open=button("连接并开放 TCP 端口",true); add(action,open,10);
         LinearLayout buttons=new LinearLayout(this); buttons.setOrientation(LinearLayout.HORIZONTAL); add(action,buttons,7);
-        query=button("查询状态",false); probe=button("测试 SSH",false);
+        query=button("查询全部端口",false); probe=button("测试 SSH",false);
         buttons.addView(query,new LinearLayout.LayoutParams(0,dp(47),1));
         LinearLayout.LayoutParams split=new LinearLayout.LayoutParams(0,dp(47),1); split.leftMargin=dp(8); buttons.addView(probe,split);
         open.setOnClickListener(v->run("open")); query.setOnClickListener(v->run("query")); probe.setOnClickListener(v->run("probe"));
@@ -113,7 +113,7 @@ public final class MainActivity extends Activity {
             router=Endpoint.host(host.getText().toString()); port=Endpoint.port(sshPort.getText().toString());
             username=user.getText().toString().trim();
             if(username.isEmpty()||username.length()>128) throw new IllegalArgumentException("请输入路由器的 SSH 用户名");
-            servicePort="probe".equals(operation)?0:Endpoint.port(targetPort.getText().toString());
+            servicePort="open".equals(operation)?Endpoint.port(targetPort.getText().toString()):0;
             command=Endpoint.command(operation,servicePort,persist.isChecked());
             if(keyUri==null && secret.length()==0) throw new IllegalArgumentException("请输入 SSH 密码，或选择私钥文件");
         }catch(IllegalArgumentException e){report("请检查输入",e.getMessage());return;}
@@ -179,6 +179,15 @@ public final class MainActivity extends Activity {
         if("probe".equals(operation)){
             boolean ok=match(raw,"CONNECTED","1");
             report(ok?"SSH 已连接":"SSH 返回未确认",raw);
+            return;
+        }
+        if("query".equals(operation)) {
+            String normalized=raw.replace("\r\n","\n");
+            String start="QUERY_ALL=1\n", end="\nQUERY_ALL_END=1";
+            int from=normalized.indexOf(start);
+            int to=from<0?-1:normalized.indexOf(end,from+start.length());
+            if(to<=from+start.length()) {report("未收到完整的端口列表",raw);return;}
+            report("全部入站放行规则","仅列出 IPv4 INPUT 及关联链中明确指定目标端口的放行规则；不代表公网可达。规则顺序、来源和接口可能影响结果。\n\n"+normalized.substring(from+start.length(),to));
             return;
         }
         String live=value(raw,"LIVE");

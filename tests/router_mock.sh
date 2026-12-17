@@ -14,9 +14,13 @@ SH
 cat > "$BOX/bin/iptables" <<'SH'
 #!/bin/sh
 set -eu
-[ "$2" = INPUT ]
+[ "$1" = -S ] || [ "$2" = INPUT ]
 case "$1" in
- -S) [ "${MOCK_IPT_READ-1}" = 1 ];;
+ -S) [ "${MOCK_IPT_READ-1}" = 1 ] || exit 4
+     if [ "$#" -eq 1 ]; then
+         cat "$STATE/snapshot"
+         while read -r port; do printf '%s\n' "-A INPUT -p tcp -m tcp --dport $port -j ACCEPT"; done < "$STATE/rules"
+     fi;;
  -C) [ "$#" = 8 ] && [ "$3 $4 $5 $7 $8" = '-p tcp --dport -j ACCEPT' ] || exit 2
      [ "${MOCK_IPT_CHECK-1}" = 1 ] || exit 2
      grep -Fqx "$6" "$STATE/rules";;
@@ -122,6 +126,39 @@ line "$(run query 30000)" PERSISTENT=1
 line "$(run open 30000 persistent)" PERSISTENT=1
 [ "$(grep -c 'ASUS-Port-Opener TCP 30000' "$F")" = 1 ]
 grep -Fq '# keep me' "$F"
+# Full query is one read, independent of target port, and must never mutate.
+echo '-P INPUT DROP' > "$BOX/snapshot"
+cp "$BOX/rules" "$BOX/before-list"
+: > "$BOX/rules"
+r=$(run query-all)
+line "$r" QUERY_ALL=1
+line "$r" '匹配规则: 0 条'
+line "$r" QUERY_ALL_END=1
+cp "$BOX/before-list" "$BOX/rules"
+cat >> "$BOX/snapshot" <<'RULES'
+-P FORWARD DROP
+-N LAN_ONLY
+-N NESTED
+-N UNREACHABLE
+-A INPUT -p tcp -i br0 --dport 1025 -j ACCEPT
+-A INPUT -p tcp ! --dport 7777 -j ACCEPT
+-A INPUT -p tcp --dport 7778 -j DROP
+-A INPUT -p tcp -m comment --comment "escaped \" fake --dport 7779 -j ACCEPT" -j RETURN
+-A INPUT -p udp -i br0 -j LAN_ONLY
+-A LAN_ONLY -g NESTED
+-A NESTED -p udp -m multiport --dports 53,1000:1002 -j ACCEPT
+-A UNREACHABLE -p udp --dport 7780 -j ACCEPT
+-A FORWARD -p tcp --dport 7781 -j ACCEPT
+RULES
+r=$(run query-all)
+line "$r" 'TCP 1025  [INPUT]'
+line "$r" 'UDP 53,1000-1002  [NESTED]'
+line "$r" 'TCP 65535  [INPUT]'
+line "$r" QUERY_ALL_END=1
+! printf '%s\n' "$r" | grep -Eq '777[789]|778[01]'
+cmp "$BOX/rules" "$BOX/before-list"
+reject env MOCK_IPT_READ=0 sh "$BOX/router.sh" query-all
+! grep -q QUERY_ALL_END "$BOX/rejected"
 mv "$BOX/bin/iptables" "$BOX/bin/iptables.disabled"
 reject run open 32111 temporary
 grep -Fq 'No firewall change was made' "$BOX/rejected"

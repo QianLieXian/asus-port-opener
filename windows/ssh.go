@@ -44,16 +44,30 @@ func command(r request) (string, error) {
 	if r.action == "probe" {
 		return "sh -s -- probe", nil
 	}
+	if r.action == "query" {
+		return "sh -s -- query-all", nil
+	}
 	if r.port < 1 || r.port > 65535 {
 		return "", errors.New("目标端口无效")
-	}
-	if r.action == "query" {
-		return fmt.Sprintf("sh -s -- query %d", r.port), nil
 	}
 	if r.action == "open" && (r.mode == "temporary" || r.mode == "persistent") {
 		return fmt.Sprintf("sh -s -- open %d %s", r.port, r.mode), nil
 	}
 	return "", errors.New("未识别的操作")
+}
+
+const queryNotice = "仅列出 IPv4 INPUT 及关联链中明确指定目标端口的放行规则；不代表公网可达。规则顺序、来源和接口可能影响结果。"
+
+func formatQuery(raw string) (string, error) {
+	const start, end = "QUERY_ALL=1\n", "\nQUERY_ALL_END=1"
+	i := strings.Index(raw, start)
+	if i >= 0 {
+		body := raw[i+len(start):]
+		if j := strings.Index(body, end); j > 0 {
+			return queryNotice + "\n\n" + body[:j], nil
+		}
+	}
+	return raw, errors.New("未收到完整的端口列表")
 }
 
 func pinVerifier(path string, approve func(string, string) bool) ssh.HostKeyCallback {
@@ -169,7 +183,13 @@ func run(r request, pinRoot string, approve func(string, string) bool) (string, 
 	e = s.Run(cmd)
 	report := strings.TrimSpace(stdout.String() + "\n" + stderr.String())
 	if e != nil {
+		if r.action == "query" {
+			return report, fmt.Errorf("查询未完成: %w", e)
+		}
 		return report, fmt.Errorf("操作未能确认完成，请先查询再重试: %w", e)
+	}
+	if r.action == "query" {
+		return formatQuery(report)
 	}
 	return report, nil
 }

@@ -108,7 +108,7 @@ func appCall(hwnd uintptr, action string) {
 		return
 	}
 	p := 0
-	if action != "probe" {
+	if action == "open" {
 		p, e = portNumber(strings.TrimSpace(txt(7)))
 		if e != nil {
 			display("目标：" + e.Error())
@@ -238,9 +238,9 @@ func main() {
 	ctl(window, "BUTTON", "持久保存（重启后保留）", 8, 274, 258, 317, 28, 0x00010003)
 	label("默认临时开放；只调整路由器自身入站防火墙，不转发到内网。", 24, 293, 576)
 	ctl(window, "BUTTON", "测试连接", 9, 24, 327, 99, 37, 0x00010000)
-	ctl(window, "BUTTON", "查询端口", 10, 133, 327, 99, 37, 0x00010000)
+	ctl(window, "BUTTON", "查询全部端口", 10, 133, 327, 130, 37, 0x00010000)
 	ctl(window, "BUTTON", "一键开放", 11, 471, 327, 129, 37, 0x00010001)
-	ctl(window, "EDIT", "可直接点击「一键开放」，也可先查询端口。", 12, 24, 380, 576, 126, 0x00A11844)
+	ctl(window, "EDIT", "查询全部端口无需填写目标端口，不会修改防火墙。", 12, 24, 380, 576, 126, 0x00A11844)
 	u.NewProc("ShowWindow").Call(window, 5)
 	u.NewProc("UpdateWindow").Call(window)
 	var m message

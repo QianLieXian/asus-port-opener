@@ -104,7 +104,11 @@ func TestSSHEndToEnd(t *testing.T) {
 							return
 						}
 						executed <- x.Command
-						_, _ = c.Write([]byte("连接正常\n"))
+						if x.Command == "sh -s -- query-all" {
+							_, _ = c.Write([]byte("QUERY_ALL=1\nTCP 28000 [INPUT]\nUDP 53 [INPUT]\nQUERY_ALL_END=1\n"))
+						} else {
+							_, _ = c.Write([]byte("连接正常\n"))
+						}
 						_, _ = c.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
 						_ = c.Close()
 						return
@@ -137,14 +141,14 @@ func TestSSHEndToEnd(t *testing.T) {
 		t.Fatal("wrong command or auth")
 	}
 	r.password, r.key, r.passphrase = "", keyPath, "fixturepass"
-	r.action = "query"
-	if _, e = run(r, conf, never); e != nil {
-		t.Fatalf("query: %v", e)
+	r.action, r.port = "query", 0
+	if result, err := run(r, conf, never); err != nil || !strings.Contains(result, "TCP 28000") || !strings.Contains(result, "UDP 53") {
+		t.Fatalf("query: %q %v", result, err)
 	}
-	if <-executed != "sh -s -- query 28000" || <-authn != "key" {
+	if <-executed != "sh -s -- query-all" || <-authn != "key" {
 		t.Fatal("wrong query command or auth")
 	}
-	r.action, r.mode = "open", "temporary"
+	r.action, r.mode, r.port = "open", "temporary", 28000
 	if _, e = run(r, conf, never); e != nil {
 		t.Fatalf("open: %v", e)
 	}
@@ -165,5 +169,11 @@ func TestSSHEndToEnd(t *testing.T) {
 	case <-authn:
 		t.Fatal("auth attempted on changed host")
 	default:
+	}
+}
+
+func TestQueryFailsWhenTruncated(t *testing.T) {
+	if _, err := formatQuery("QUERY_ALL=1\nTCP 28000"); err == nil {
+		t.Fatal("accepted truncated response")
 	}
 }

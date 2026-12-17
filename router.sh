@@ -67,6 +67,60 @@ IPT=$(find_exe iptables) || die 'Cannot find IPv4 iptables in system directories
 NVRAM=$(find_exe nvram) || NVRAM=''
 euid=$(effective_uid) || die 'Cannot determine the SSH effective UID: /proc/self/status and id are unavailable. No firewall change was made.'
 [ "$euid" = 0 ] || die "SSH session is not root (effective UID $euid). No firewall change was made."
+if [ "$ACTION" = query-all ]; then
+    rules=$("$IPT" -S) || die 'Could not read IPv4 firewall rules.'
+    # Walk chains reachable from INPUT only. Rules are displayed as configured,
+    # not evaluated for any particular interface, source or packet.
+    rows=$(printf '%s\n' "$rules" | awk '
+        $1 == "-P" && $2 == "INPUT" { policy = $3 }
+        $1 == "-N" { declared[$2] = 1 }
+        $1 == "-A" {
+            line = $0
+            gsub(/"([^"\\]|\\.)*"/, "__quoted__", line)
+            n = split(line, field, /[[:space:]]+/)
+            num++
+            chain[num] = field[2]
+            raw[num] = $0
+            for (i = 3; i < n; i++) {
+                f = field[i]
+                if (f == "-j" || f == "--jump" || f == "-g" || f == "--goto") target[num] = field[++i]
+                else if (f == "-p" || f == "--protocol") {
+                    if (field[i-1] != "!") proto[num] = field[i+1]
+                    i++
+                } else if (f ~ /^--(dport|dports|destination-port|destination-ports)$/) {
+                    if (field[i-1] != "!" && field[i+1] != "!" && field[i+1] ~ /^[0-9]+([,:][0-9]+)*$/) ports[num] = field[i+1]
+                    else ports[num] = ""
+                    i++
+                } else if (f ~ /^(--comment|--log-prefix|--string|--hex-string)$/) i++
+            }
+        }
+        END {
+            if (policy == "") exit 2
+            print "INPUT 默认策略: " policy
+            reachable["INPUT"] = 1
+            do {
+                changed = 0
+                for (i = 1; i <= num; i++)
+                    if (reachable[chain[i]] && declared[target[i]] && !reachable[target[i]]) {
+                        reachable[target[i]] = 1
+                        changed = 1
+                    }
+            } while (changed)
+            count = 0
+            for (i = 1; i <= num; i++)
+                if (reachable[chain[i]] && target[i] == "ACCEPT" && ports[i] != "" && proto[i] ~ /^(tcp|udp)$/) {
+                    label = toupper(proto[i]) " " ports[i]
+                    gsub(/:/, "-", label)
+                    print label "  [" chain[i] "]"
+                    print "  " raw[i]
+                    count++
+                }
+            if (!count) print "未发现明确指定目标端口的 TCP/UDP 放行规则。"
+            print "匹配规则: " count " 条"
+        }') || die 'Could not interpret the IPv4 firewall rule list.'
+    printf 'QUERY_ALL=1\n%s\nQUERY_ALL_END=1\n' "$rows"
+    exit 0
+fi
 "$IPT" -S INPUT >/dev/null || die 'Found iptables, but could not read IPv4 INPUT; check firmware and SSH privileges.'
 if [ "$ACTION" = probe ]; then
     printf 'CONNECTED=1\nIPTABLES=%s\n' "$IPT"

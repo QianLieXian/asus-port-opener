@@ -17,8 +17,8 @@ class Endpoint {
     }
     static String command(String operation, int port, boolean persistent) {
         if ("probe".equals(operation)) return "sh -s -- probe";
+        if ("query".equals(operation)) return "sh -s -- query-all";
         if (port < 1 || port > 65535) throw new IllegalArgumentException("端口超出范围");
-        if ("query".equals(operation)) return "sh -s -- query " + port;
         if ("open".equals(operation)) return "sh -s -- open " + port + (persistent ? " persistent" : " temporary");
         throw new IllegalArgumentException("未知操作");
     }

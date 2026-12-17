@@ -25,10 +25,11 @@ var (
 	font     uintptr
 	pinRoot  string
 	working  bool
-	out      = make(chan string, 1)
+	out      = make(chan completion, 1)
 	prompts  = make(chan approval, 1)
 )
 
+type completion struct{ text, failure, action string }
 type approval struct {
 	host, fp string
 	answer   chan bool
@@ -134,6 +135,15 @@ func appCall(hwnd uintptr, action string) {
 			}
 			return <-a.answer
 		})
+		if action == "query" {
+			c := completion{text: result, action: action}
+			if err != nil {
+				c.failure = err.Error()
+			}
+			out <- c
+			post.Call(hwnd, 0x8002, 0, 0)
+			return
+		}
 		if err != nil {
 			if result != "" {
 				result += "\n\n"
@@ -142,7 +152,7 @@ func appCall(hwnd uintptr, action string) {
 		} else if result == "" {
 			result = "命令已完成，但路由器未返回详情。"
 		}
-		out <- result
+		out <- completion{text: result, action: action}
 		post.Call(hwnd, 0x8002, 0, 0)
 	}()
 }
@@ -156,6 +166,8 @@ func wndProc(hwnd uintptr, id uint32, w, l uintptr) uintptr {
 	case 2:
 		u.NewProc("PostQuitMessage").Call(0)
 		return 0
+	case 0x138:
+		return paintLabel(w, l, controls[12])
 	case 0x111:
 		if w>>16&0xffff != 0 {
 			return 0
@@ -178,7 +190,17 @@ func wndProc(hwnd uintptr, id uint32, w, l uintptr) uintptr {
 		a.answer <- ans == 6
 		return 0
 	case 0x8002:
-		display(<-out)
+		completed := <-out
+		if completed.action == "query" {
+			if completed.failure == "" {
+				display("查询完成。完整规则可在独立窗口查看。")
+			} else {
+				display("查询失败。请在独立窗口查看错误详情。")
+			}
+			showResults(hwnd, completed.text, completed.failure)
+		} else {
+			display(completed.text)
+		}
 		working = false
 		for _, i := range []int{9, 10, 11} {
 			u.NewProc("EnableWindow").Call(controls[i], 1)
@@ -200,7 +222,8 @@ func main() {
 	cursor, _, _ := u.NewProc("LoadCursorW").Call(0, 32512)
 	icon, _, _ := u.NewProc("LoadIconW").Call(0, 32512)
 	class := syscall.StringToUTF16Ptr("ASUSPortOpenerWindow")
-	wc := wndClass{proc: syscall.NewCallback(wndProc), instance: inst, icon: icon, cursor: cursor, background: 16, class: uintptr(unsafe.Pointer(class))}
+	loadWindowPalette()
+	wc := wndClass{proc: syscall.NewCallback(wndProc), instance: inst, icon: icon, cursor: cursor, background: resultPageBrush, class: uintptr(unsafe.Pointer(class))}
 	a, _, _ := u.NewProc("RegisterClassW").Call(uintptr(unsafe.Pointer(&wc)))
 	if a == 0 {
 		return
@@ -218,7 +241,7 @@ func main() {
 	field := func(s string, id, x, y, w int, extra uintptr) {
 		ctl(window, "EDIT", s, id, x, y, w, 26, 0x00810080|extra)
 	}
-	label("路由器 SSH   /   测试、查询与开放端口", 24, 16, 550)
+	send.Call(ctl(window, "STATIC", "路由器端口管理", 0, 24, 12, 550, 34, 0), 0x30, newFont(25, 700), 1)
 	label("路由器地址", 24, 54, 110)
 	field("192.168.50.1", 1, 143, 50, 220, 0)
 	label("SSH 端口", 378, 54, 85)
@@ -249,7 +272,26 @@ func main() {
 		if int32(v) <= 0 {
 			break
 		}
-		handled, _, _ := u.NewProc("IsDialogMessageW").Call(window, uintptr(unsafe.Pointer(&m)))
+		target := window
+		if results != nil {
+			child, _, _ := u.NewProc("IsChild").Call(results.h, m.hwnd)
+			if child != 0 || m.hwnd == results.h {
+				target = results.h
+				if m.id == 0x100 && m.w == 0x46 {
+					ctrl, _, _ := u.NewProc("GetKeyState").Call(0x11)
+					if int16(ctrl) < 0 && results.diagnostic == "" {
+						u.NewProc("SetFocus").Call(results.input)
+						send.Call(results.input, 0xB1, 0, ^uintptr(0))
+						continue
+					}
+				}
+				if m.id == 0x100 && m.w == 0x1B {
+					u.NewProc("DestroyWindow").Call(target)
+					continue
+				}
+			}
+		}
+		handled, _, _ := u.NewProc("IsDialogMessageW").Call(target, uintptr(unsafe.Pointer(&m)))
 		if handled == 0 {
 			u.NewProc("TranslateMessage").Call(uintptr(unsafe.Pointer(&m)))
 			u.NewProc("DispatchMessageW").Call(uintptr(unsafe.Pointer(&m)))

@@ -56,20 +56,6 @@ func command(r request) (string, error) {
 	return "", errors.New("未识别的操作")
 }
 
-const queryNotice = "仅列出 IPv4 INPUT 及关联链中明确指定目标端口的放行规则；不代表公网可达。规则顺序、来源和接口可能影响结果。"
-
-func formatQuery(raw string) (string, error) {
-	const start, end = "QUERY_ALL=1\n", "\nQUERY_ALL_END=1"
-	i := strings.Index(raw, start)
-	if i >= 0 {
-		body := raw[i+len(start):]
-		if j := strings.Index(body, end); j > 0 {
-			return queryNotice + "\n\n" + body[:j], nil
-		}
-	}
-	return raw, errors.New("未收到完整的端口列表")
-}
-
 func pinVerifier(path string, approve func(string, string) bool) ssh.HostKeyCallback {
 	return func(host string, _ net.Addr, key ssh.PublicKey) error {
 		fp := ssh.FingerprintSHA256(key)
@@ -106,11 +92,13 @@ func pinVerifier(path string, approve func(string, string) bool) ssh.HostKeyCall
 	}
 }
 
-type output struct{ bytes.Buffer }
+type output struct {
+	bytes.Buffer
+	limit int
+}
 
 func (o *output) Write(p []byte) (int, error) {
-	const limit = 64 * 1024
-	if n := limit - o.Len(); n > 0 {
+	if n := o.limit - o.Len(); n > 0 {
 		if n > len(p) {
 			n = len(p)
 		}
@@ -177,7 +165,10 @@ func run(r request, pinRoot string, approve func(string, string) bool) (string, 
 		return "", e
 	}
 	defer s.Close()
-	stdout, stderr := &output{}, &output{}
+	stdout, stderr := &output{limit: 64 << 10}, &output{limit: 16 << 10}
+	if r.action == "query" {
+		stdout.limit = 2 << 20
+	}
 	s.Stdin = bytes.NewReader(script)
 	s.Stdout, s.Stderr = stdout, stderr
 	e = s.Run(cmd)
@@ -189,7 +180,8 @@ func run(r request, pinRoot string, approve func(string, string) bool) (string, 
 		return report, fmt.Errorf("操作未能确认完成，请先查询再重试: %w", e)
 	}
 	if r.action == "query" {
-		return formatQuery(report)
+		_, e := parsePortReport(report)
+		return report, e
 	}
 	return report, nil
 }

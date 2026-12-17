@@ -28,10 +28,12 @@ public final class MainActivity extends Activity {
     private volatile boolean destroyed;
     private boolean busy;
     private LinearLayout form;
+    private ScrollView home;
+    private LinearLayout results;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        ScrollView scroll=new ScrollView(this); scroll.setFillViewport(true); scroll.setBackgroundColor(0xfff1f6f5);
+        ScrollView scroll=new ScrollView(this); home=scroll; scroll.setFillViewport(true); scroll.setBackgroundColor(0xfff1f6f5);
         FrameLayout center=new FrameLayout(this);
         form=new LinearLayout(this); form.setOrientation(LinearLayout.VERTICAL);
         FrameLayout.LayoutParams fit=new FrameLayout.LayoutParams(-1,-2,Gravity.TOP|Gravity.CENTER_HORIZONTAL);
@@ -48,7 +50,7 @@ public final class MainActivity extends Activity {
         }
 
         LinearLayout hero=new LinearLayout(this); hero.setOrientation(LinearLayout.VERTICAL);
-        GradientDrawable heroBg=new GradientDrawable(GradientDrawable.Orientation.TL_BR,new int[]{0xff112d2a,0xff176456});
+        GradientDrawable heroBg=new GradientDrawable(GradientDrawable.Orientation.TL_BR,new int[]{0xff122e35,0xff175b59});
         heroBg.setCornerRadius(dp(24)); hero.setBackground(heroBg); hero.setPadding(dp(19),dp(17),dp(19),dp(19));
         add(form,hero,0);
         TextView brand=label("ASUS ROUTER  /  SSH",12,0xfface6da); brand.setLetterSpacing(.08f); add(hero,brand,0);
@@ -150,7 +152,7 @@ public final class MainActivity extends Activity {
                 if(cause.toLowerCase(java.util.Locale.ROOT).contains("hostkey has been changed"))
                     cause="主机密钥已改变，连接已拒绝。请在路由器侧核实，不能在这里覆盖原记录。";
                 final String safe=cause;
-                main(()->report("操作未确认成功",safe));
+                main(()->{report("操作未确认成功",safe); if("query".equals(operation)) showRules(null,safe);});
             }finally {
                 Arrays.fill(password,(byte)0); if(privateKey!=null)Arrays.fill(privateKey,(byte)0);
                 main(()->{running=null; setBusy(false);});
@@ -175,7 +177,7 @@ public final class MainActivity extends Activity {
     }
 
     private void render(String operation,int p,int code,String raw){
-        if(code!=0){report("路由器返回错误 · "+code,raw.isEmpty()?"没有返回详细信息。":raw);return;}
+        if(code!=0){String msg=raw.isEmpty()?"没有返回详细信息。":raw; report("路由器返回错误 · "+code,msg); if("query".equals(operation)) showRules(null,"路由器返回错误 · "+code+"\n"+msg); return;}
         if("probe".equals(operation)){
             boolean ok=match(raw,"CONNECTED","1");
             report(ok?"SSH 已连接":"SSH 返回未确认",raw);
@@ -186,8 +188,9 @@ public final class MainActivity extends Activity {
             String start="QUERY_ALL=1\n", end="\nQUERY_ALL_END=1";
             int from=normalized.indexOf(start);
             int to=from<0?-1:normalized.indexOf(end,from+start.length());
-            if(to<=from+start.length()) {report("未收到完整的端口列表",raw);return;}
-            report("全部入站放行规则","仅列出 IPv4 INPUT 及关联链中明确指定目标端口的放行规则；不代表公网可达。规则顺序、来源和接口可能影响结果。\n\n"+normalized.substring(from+start.length(),to));
+            if(to<from+start.length() || from<0) {report("未收到完整的端口列表","请重试查询。"); showRules(null,"未收到完整的端口列表。"+(raw.isEmpty()?"":"\n"+raw)); return;}
+            report("查询完成","已在独立页面显示入站放行规则。");
+            showRules(normalized.substring(from+start.length(),to),null);
             return;
         }
         String live=value(raw,"LIVE");
@@ -199,6 +202,126 @@ public final class MainActivity extends Activity {
         String pstate="1".equals(persisted)?"已写入启动规则":"0".equals(persisted)?"没有持久规则":"disabled".equals(persisted)?"持久功能不可用":"未知";
         report(("1".equals(live)?"已开放":"未开放")+" · TCP "+p,"当前："+("1".equals(live)?"已放行":"未放行")+"\n持久："+pstate+(raw.isEmpty()?"":"\n\n"+raw));
     }
+    private void showRules(String data,String error) {
+        android.view.inputmethod.InputMethodManager ime=(android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE);
+        if(ime!=null) ime.hideSoftInputFromWindow(home.getWindowToken(),0);
+        results=new LinearLayout(this); results.setOrientation(LinearLayout.VERTICAL);
+        results.setBackgroundColor(0xfff1f6f5); results.setPadding(dp(16),dp(12),dp(16),dp(10));
+        if(Build.VERSION.SDK_INT>=35) results.setOnApplyWindowInsetsListener((v,insets)->{
+            android.graphics.Insets b=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout()|WindowInsets.Type.ime());
+            v.setPadding(b.left+dp(16),b.top+dp(12),b.right+dp(16),b.bottom+dp(10));
+            return insets;
+        });
+        LinearLayout bar=new LinearLayout(this); bar.setGravity(Gravity.CENTER_VERTICAL);
+        Button back=button("‹ 返回",false); back.setOnClickListener(v->leaveResults()); bar.addView(back);
+        TextView title=heavy("入站放行规则",20,INK); title.setGravity(Gravity.CENTER);
+        bar.addView(title,new LinearLayout.LayoutParams(0,dp(48),1));
+        Button copy=button("复制",false); bar.addView(copy);
+        String content=error==null?data:error;
+        copy.setOnClickListener(v->{
+            android.content.ClipboardManager clipboard=(android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
+            if(clipboard!=null) clipboard.setPrimaryClip(ClipData.newPlainText("入站放行规则",content));
+            if(Build.VERSION.SDK_INT<33) Toast.makeText(this,"已复制",Toast.LENGTH_SHORT).show();
+        });
+        add(results,bar,0);
+        results.setFocusableInTouchMode(true);
+        if(error!=null){
+            add(results,heavy("查询未完成",16,INK),14);
+            ScrollView message=new ScrollView(this);
+            TextView explanation=label(error,14,SECOND); explanation.setTextIsSelectable(true);
+            message.addView(explanation); results.addView(message,new LinearLayout.LayoutParams(-1,0,1));
+        } else {
+            String policy="未知";
+            java.util.ArrayList<String[]> all=new java.util.ArrayList<>();
+            for(String line:data.split("\\n")){
+                if(line.startsWith("INPUT 默认策略: ")) policy=line.substring("INPUT 默认策略: ".length());
+                else if(line.startsWith("TCP ")||line.startsWith("UDP ")) all.add(new String[]{line,""});
+                else if(line.startsWith("  -A ")&&!all.isEmpty()) all.get(all.size()-1)[1]=line.trim();
+            }
+            add(results,label("IPv4 INPUT · 默认策略 "+policy+" · 不代表公网可达",12,SECOND),10);
+            EditText search=field(results,"筛选规则","",InputType.TYPE_CLASS_TEXT);
+            search.setHint("端口、TCP / UDP、链或来源");
+            search.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
+            TextView count=label("",12,SECOND); add(results,count,8);
+            FrameLayout body=new FrameLayout(this);
+            LinearLayout.LayoutParams bodyParams=new LinearLayout.LayoutParams(-1,0,1); bodyParams.topMargin=dp(6);
+            results.addView(body,bodyParams);
+            ListView list=new ListView(this); list.setFastScrollEnabled(true); list.setDividerHeight(dp(5));
+            list.setDivider(new android.graphics.drawable.ColorDrawable(0xfff1f6f5)); list.setDividerHeight(dp(5));
+            TextView empty=label("",15,SECOND); empty.setGravity(Gravity.CENTER);
+            body.addView(list,new FrameLayout.LayoutParams(-1,-1)); body.addView(empty,new FrameLayout.LayoutParams(-1,-1));
+            list.setEmptyView(empty);
+            final java.util.ArrayList<String[]> visible=new java.util.ArrayList<>();
+            BaseAdapter adapter=new BaseAdapter(){
+                public int getCount(){return visible.size();}
+                public Object getItem(int pos){return visible.get(pos);}
+                public long getItemId(int pos){return pos;}
+                public View getView(int pos,View recycled,android.view.ViewGroup parent){
+                    LinearLayout row=(LinearLayout)recycled;
+                    if(row==null){
+                        row=new LinearLayout(MainActivity.this); row.setOrientation(LinearLayout.VERTICAL);
+                        row.setPadding(dp(12),dp(8),dp(16),dp(8));
+                        row.setBackground(shape(0xffffffff,BORDER,10));
+                        add(row,heavy("",15,TEAL),0); TextView raw=label("",12,SECOND);
+                        raw.setMaxLines(2); raw.setEllipsize(android.text.TextUtils.TruncateAt.END); add(row,raw,1);
+                    }
+                    String[] item=visible.get(pos);
+                    ((TextView)row.getChildAt(0)).setText(item[0]);
+                    ((TextView)row.getChildAt(1)).setText(item[1]);
+                    return row;
+                }
+            };
+            list.setAdapter(adapter);
+            list.setOnItemClickListener((parent,view,pos,id)->{
+                String[] item=visible.get(pos);
+                new AlertDialog.Builder(this).setTitle(item[0]).setMessage(item[1]).setPositiveButton("关闭",null).show();
+            });
+            Runnable filter=()->{
+                String q=search.getText().toString().trim().toLowerCase(java.util.Locale.ROOT);
+                visible.clear();
+                for(String[] item:all) if(matchesRule(item,q))visible.add(item);
+                count.setText(visible.size()+" / "+all.size()+" 条规则 · 点按查看原文");
+                empty.setText(all.isEmpty()?"未发现明确指定目标端口的放行规则":"没有匹配的规则");
+                adapter.notifyDataSetChanged(); if(!visible.isEmpty()) list.setSelection(0);
+            };
+            search.addTextChangedListener(new android.text.TextWatcher(){
+                public void beforeTextChanged(CharSequence s,int a,int c,int f){}
+                public void onTextChanged(CharSequence s,int a,int b,int c){filter.run();}
+                public void afterTextChanged(android.text.Editable e){}
+            });
+            filter.run();
+        }
+        setContentView(results); results.requestFocus();
+    }
+
+    private static boolean matchesRule(String[] item,String query){
+        if(query.isEmpty()) return true;
+        if(query.matches("[0-9]{1,5}")){
+            int port=Integer.parseInt(query);
+            if(port<1||port>65535) return false;
+            int end=item[0].indexOf(' ',4);
+            String ports=item[0].substring(4,end<0?item[0].length():end);
+            for(String part:ports.split(",")){
+                String[] ends=part.split("-",2);
+                try{
+                    int low=Integer.parseInt(ends[0]);
+                    int high=ends.length==2?Integer.parseInt(ends[1]):low;
+                    if(low<=port&&port<=high) return true;
+                }catch(NumberFormatException ignored){}
+            }
+            return false;
+        }
+        return (item[0]+" "+item[1]).toLowerCase(java.util.Locale.ROOT).contains(query);
+    }
+
+    private void leaveResults(){
+        if(results==null)return;
+        android.view.inputmethod.InputMethodManager ime=(android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE);
+        if(ime!=null) ime.hideSoftInputFromWindow(results.getWindowToken(),0);
+        results=null; setContentView(home);
+    }
+    @Override public void onBackPressed(){if(results!=null)leaveResults();else super.onBackPressed();}
+
     private static boolean match(String raw,String key,String expected){return expected.equals(value(raw,key));}
     private static String value(String raw,String key){
         for(String line:raw.split("\\r?\\n"))if(line.startsWith(key+"="))return line.substring(key.length()+1).trim();

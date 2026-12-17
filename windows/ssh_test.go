@@ -105,7 +105,7 @@ func TestSSHEndToEnd(t *testing.T) {
 						}
 						executed <- x.Command
 						if x.Command == "sh -s -- query-all" {
-							_, _ = c.Write([]byte("QUERY_ALL=1\nTCP 28000 [INPUT]\nUDP 53 [INPUT]\nQUERY_ALL_END=1\n"))
+							_, _ = c.Write([]byte("QUERY_ALL=1\nINPUT 默认策略: DROP\nTCP 28000  [INPUT]\n  -A INPUT -p tcp --dport 28000 -j ACCEPT\nUDP 53  [INPUT]\n  -A INPUT -p udp --dport 53 -j ACCEPT\n匹配规则: 2 条\nQUERY_ALL_END=1\n"))
 						} else {
 							_, _ = c.Write([]byte("连接正常\n"))
 						}
@@ -173,7 +173,7 @@ func TestSSHEndToEnd(t *testing.T) {
 }
 
 func TestQueryFailsWhenTruncated(t *testing.T) {
-	if _, err := formatQuery("QUERY_ALL=1\nTCP 28000"); err == nil {
+	if _, err := parsePortReport("QUERY_ALL=1\nTCP 28000"); err == nil {
 		t.Fatal("accepted truncated response")
 	}
 }

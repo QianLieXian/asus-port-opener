@@ -51,6 +51,7 @@ SCRIPTS=/jffs/scripts
 FILE=$SCRIPTS/firewall-start
 LOCK=/tmp/.asus-port-opener-lock
 TMP=''
+WORKDIR=''
 BACKUP=''
 PERSIST_CHANGED=0
 HAD_FILE=0
@@ -58,6 +59,7 @@ TAG=ASUS-Port-Opener-managed
 ACTIVE_LOCK=0
 cleanup() {
     [ -z "$TMP" ] || rm -f "$TMP"
+    [ -z "$WORKDIR" ] || rmdir "$WORKDIR" 2>/dev/null || :
     if [ "$ACTIVE_LOCK" = 1 ]; then rmdir "$LOCK" 2>/dev/null || :; fi
 }
 lock() {
@@ -65,6 +67,22 @@ lock() {
     ACTIVE_LOCK=1
     trap cleanup 0
     trap 'exit 1' HUP INT TERM
+}
+# Keep backups and the staged file on JFFS, so replacing the hook is a
+# same-filesystem rename. mkdir is atomic and rejects an existing name/symlink.
+prepare_workdir() {
+    [ -n "$WORKDIR" ] && return 0
+    n=0
+    while [ "$n" -lt 24 ]; do
+        candidate="$SCRIPTS/.asus-port-opener.$$.$n"
+        if (umask 077; mkdir "$candidate") 2>/dev/null; then
+            WORKDIR=$candidate
+            return 0
+        fi
+        [ -e "$candidate" ] || [ -L "$candidate" ] || return 1
+        n=$((n+1))
+    done
+    return 1
 }
 IPT=$(find_exe iptables) || die 'Cannot find IPv4 iptables in system directories or SSH PATH. No firewall change was made. Check the firmware or paste the read-only diagnostic from the README.'
 NVRAM=$(find_exe nvram) || NVRAM=''
@@ -207,9 +225,10 @@ close_one() {
         hook=$?
         case "$hook" in
             0)
-                CLOSE_BACKUP=$(mktemp "$SCRIPTS/firewall-start.apo-backup.XXXXXX") || die 'Cannot prepare backup.'
-                cp -p "$FILE" "$CLOSE_BACKUP" || die 'Cannot back up existing firewall-start.'
-                TMP=$(mktemp "$SCRIPTS/.firewall-start.apo.XXXXXX") || die 'Cannot prepare firewall-start update.'
+                prepare_workdir || die 'Cannot create a private staging directory on JFFS. No live rule was deleted.'
+                CLOSE_BACKUP="$WORKDIR/firewall-start.$PROTO-$PORT.bak"
+                cp -p "$FILE" "$CLOSE_BACKUP" || { rm -f "$CLOSE_BACKUP"; die 'Cannot back up existing firewall-start.'; }
+                TMP="$WORKDIR/firewall-start.new"
                 cp -p "$FILE" "$TMP" || die 'Cannot preserve firewall-start permissions.'
                 edit_blocks remove > "$TMP" && sh -n "$TMP" && mv -f "$TMP" "$FILE" || die 'Could not remove the startup rule; no live rule was deleted.'
                 ;;
@@ -287,7 +306,7 @@ fi
 restore_file() {
     if [ "$PERSIST_CHANGED" = 1 ]; then
         if [ "$HAD_FILE" = 1 ]; then
-            mv -f "$BACKUP" "$FILE" || printf '%s\n' 'Rollback failed; use the firewall-start backup in /jffs/scripts.' >&2
+            mv -f "$BACKUP" "$FILE" || printf '%s\n' 'Rollback failed; use the backup inside the .asus-port-opener directory under /jffs/scripts.' >&2
         else
             rm -f "$FILE" || printf '%s\n' 'Rollback failed; inspect firewall-start in /jffs/scripts.' >&2
         fi
@@ -308,11 +327,12 @@ if [ "$MODE" = persistent ]; then
         fi
     fi
     if [ ! -s "$FILE" ] || ! grep -Fqx "$BLOCK" "$FILE" || [ ! -x "$FILE" ]; then
+        prepare_workdir || die 'Cannot create a private staging directory on JFFS. No firewall rule was changed.'
         if [ "$HAD_FILE" = 1 ]; then
-            BACKUP=$(mktemp "$SCRIPTS/firewall-start.apo-backup.XXXXXX") || die 'Cannot prepare backup.'
-            cp -p "$FILE" "$BACKUP" || die 'Cannot back up existing firewall-start.'
+            BACKUP="$WORKDIR/firewall-start.$PROTO-$PORT.bak"
+            cp -p "$FILE" "$BACKUP" || { rm -f "$BACKUP"; die 'Cannot back up existing firewall-start.'; }
         fi
-        TMP=$(mktemp "$SCRIPTS/.firewall-start.apo.XXXXXX") || die 'Cannot prepare firewall-start update.'
+        TMP="$WORKDIR/firewall-start.new"
         if [ "$HAD_FILE" = 1 ]; then cp -p "$FILE" "$TMP" || die 'Cannot preserve firewall-start permissions.'; fi
         if [ ! -s "$FILE" ]; then
             printf '#!/bin/sh\n%s\n' "$BLOCK" > "$TMP" || die 'Cannot write firewall-start.'

@@ -11,6 +11,21 @@ cat > "$BOX/bin/id" <<'SH'
 #!/bin/sh
 echo "${MOCK_UID-0}"
 SH
+# Simulate BusyBox firmware with no mktemp executable. The router script,
+# unlike this test runner, must never try to invoke it.
+cat > "$BOX/bin/mktemp" <<'SH'
+#!/bin/sh
+echo called > "$STATE/unexpected-mktemp"
+echo 'sh: mktemp: not found' >&2
+exit 127
+SH
+cat > "$BOX/bin/mkdir" <<'SH'
+#!/bin/sh
+case "$1" in
+    */.asus-port-opener.*) [ "${MOCK_MKDIR-1}" = 1 ] || exit 1;;
+esac
+exec /bin/mkdir "$@"
+SH
 cat > "$BOX/bin/iptables" <<'SH'
 #!/bin/sh
 set -eu
@@ -243,8 +258,13 @@ reject run close udp:35100 'udp:1; echo x'
 reject run open 35100 temporary udp
 grep -Fq 'untagged rule' "$BOX/rejected"
 
+before_hook=$(cat "$F")
+reject env MOCK_MKDIR=0 sh "$BOX/router.sh" open 47984 persistent tcp
+grep -Fq 'Cannot create a private staging directory' "$BOX/rejected"
+[ "$(cat "$F")" = "$before_hook" ]
+if grep -Fqx 47984 "$BOX/rules" || [ -e "$BOX/unexpected-mktemp" ]; then exit 1; fi
 mv "$BOX/bin/iptables" "$BOX/bin/iptables.disabled"
 reject run open 32111 temporary
 grep -Fq 'No firewall change was made' "$BOX/rejected"
 ! grep -Fqx 32111 "$BOX/rules"
-printf '%s\n' 'Router mock tests passed: connection probe, input validation, live/persistent query, idempotence, script preservation, backup, reboot hook, rollback, protocol-aware close, SSH and unmanaged-rule protection.'
+printf '%s\n' 'Router mock tests passed: connection probe, input validation, live/persistent query, idempotence, script preservation, backup, reboot hook, rollback, protocol-aware close, SSH and unmanaged-rule protection, and persistent edits without mktemp.'
